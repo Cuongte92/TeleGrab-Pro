@@ -1,0 +1,35 @@
+name: TeleGrab
+options:
+  bundleIdPrefix: com.telegrab
+  deploymentTarget:
+    iOS: "16.0"
+
+packages:
+  TDLibKit:
+    url: https://github.com/Swiftgram/TDLibKit
+    exactVersion: "1.5.2-tdlib-1.8.71-96f502d3"
+
+targets:
+  TeleGrab:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: src
+    dependencies:
+      - package: TDLibKit
+        product: TDLibKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.telegrab.pro
+        PRODUCT_NAME: TeleGrab
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    scheme: {}

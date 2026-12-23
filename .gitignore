@@ -1,0 +1,5 @@
+.DS_Store
+TeleGrab.xcodeproj/
+build/
+Payload/
+*.ipa
