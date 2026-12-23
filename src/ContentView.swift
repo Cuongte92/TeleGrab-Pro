@@ -17,6 +17,7 @@
 
 import AVFoundation
 import AVKit
+import CommonCrypto
 import Foundation
 import SwiftUI
 import TDLibKit
@@ -30,6 +31,7 @@ import WebKit
 struct TeleGrabApp: App {
     @StateObject private var manager = TeleGrabManager()
     @StateObject private var httpManager = MultiThreadDownloadManager()
+    @StateObject private var hlsManager = HLSDownloadManager()
     @StateObject private var webController = WebBrowserController()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -38,6 +40,7 @@ struct TeleGrabApp: App {
             ContentView()
                 .environmentObject(manager)
                 .environmentObject(httpManager)
+                .environmentObject(hlsManager)
                 .environmentObject(webController)
                 .preferredColorScheme(.dark)
                 .tint(TeleGrabTheme.accentBlue)
@@ -49,6 +52,7 @@ struct TeleGrabApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
                     manager.prepareForTermination()
                     httpManager.prepareForTermination()
+                    hlsManager.prepareForTermination()
                 }
         }
     }
@@ -1155,6 +1159,7 @@ final class TeleGrabManager: ObservableObject {
 
 enum DownloadLinkRoute: Equatable {
     case telegram(String)
+    case hls(URL)
     case http(URL)
     case invalid
 }
@@ -1169,8 +1174,36 @@ enum DownloadURLRouter {
         "www.telegram.dog"
     ]
 
+    private static let wrappingQuotes = CharacterSet(charactersIn: "\"'`“”‘’<>")
+
+    static func cleanInput(_ rawInput: String) -> String {
+        var current = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        while !current.isEmpty {
+            let trimmed = current
+                .trimmingCharacters(in: wrappingQuotes)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == current {
+                break
+            }
+            current = trimmed
+        }
+        return current
+    }
+
+    static func isHLSURL(_ url: URL) -> Bool {
+        if url.pathExtension.lowercased() == "m3u8" {
+            return true
+        }
+        let lowerPath = url.path.lowercased()
+        if lowerPath.contains(".m3u8") {
+            return true
+        }
+        let lowerFull = url.absoluteString.lowercased()
+        return lowerFull.contains(".m3u8")
+    }
+
     static func classify(_ rawInput: String) -> DownloadLinkRoute {
-        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = cleanInput(rawInput)
         guard !trimmed.isEmpty else { return .invalid }
 
         // Check Telegram hosts first (supports scheme-less t.me/... like TelegramLinkParser)
@@ -1181,7 +1214,7 @@ enum DownloadURLRouter {
             return .telegram(trimmed)
         }
 
-        // Direct HTTP / HTTPS URL
+        // Direct HTTP / HTTPS or HLS (.m3u8) URL
         let lower = trimmed.lowercased()
         guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else {
             return .invalid
@@ -1201,6 +1234,9 @@ enum DownloadURLRouter {
               let host = url.host, !host.isEmpty
         else {
             return .invalid
+        }
+        if isHLSURL(url) {
+            return .hls(url)
         }
         return .http(url)
     }
@@ -2497,6 +2533,1099 @@ extension MultiThreadDownloadManager: URLSessionDownloadDelegate {
     }
 }
 
+// MARK: - Native HLS (.m3u8) Segment Downloader & Auto-MP4 Engine
+
+enum HLSOutputFormat: String, CaseIterable, Identifiable {
+    case mp4 = "mp4"
+    case ts = "ts"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        rawValue.uppercased()
+    }
+}
+
+enum HLSDownloadPhase: Equatable {
+    case downloading
+    case paused
+    case merging
+    case converting
+}
+
+struct HLSActiveDownload: Identifiable, Equatable {
+    let id: UUID
+    let sourceURL: URL
+    var fileName: String
+    var downloadedSegments: Int
+    var totalSegments: Int
+    var downloadedBytes: Int64
+    var speedBytesPerSecond: Double
+    var phase: HLSDownloadPhase
+
+    var isPaused: Bool {
+        phase == .paused
+    }
+
+    var isFinalizing: Bool {
+        phase == .merging || phase == .converting
+    }
+
+    var progress: Double {
+        switch phase {
+        case .merging:
+            return 0.97
+        case .converting:
+            return 0.99
+        case .downloading, .paused:
+            guard totalSegments > 0 else { return 0 }
+            return min(0.96, max(0, Double(downloadedSegments) / Double(totalSegments)))
+        }
+    }
+
+    var percentText: String {
+        switch phase {
+        case .merging:
+            return "97%"
+        case .converting:
+            return "99%"
+        case .downloading, .paused:
+            guard totalSegments > 0 else { return "…" }
+            let clamped = min(96, max(0, Int((progress * 100).rounded())))
+            return "\(clamped)%"
+        }
+    }
+
+    var detailText: String {
+        let sizeText = TeleGrabFormatters.formatBytes(downloadedBytes)
+        switch phase {
+        case .paused:
+            return "Paused • \(downloadedSegments)/\(totalSegments) segs • \(sizeText)"
+        case .merging:
+            return "Merging \(totalSegments) segs • \(sizeText)"
+        case .converting:
+            return "Converting to MP4 • \(sizeText)"
+        case .downloading:
+            return "\(downloadedSegments)/\(totalSegments) segs • \(sizeText) • \(TeleGrabFormatters.formatSpeed(speedBytesPerSecond))"
+        }
+    }
+}
+
+@MainActor
+final class HLSDownloadManager: ObservableObject {
+    static let maxConcurrentWorkers: Int = 12
+    static let outputFormatDefaultsKey: String = "hlsOutputFormat"
+    private static let maxSegmentRetries: Int = 3
+    private static let mergeBufferBytes: Int = 1_048_576
+
+    @Published var activeDownloads: [HLSActiveDownload] = []
+    @Published var isPreparingLink: Bool = false
+    @Published var downloadErrorMessage: String?
+
+    var onDownloadCompleted: (() -> Void)?
+
+    private struct ByteRangeSpec: Sendable {
+        let offset: Int64
+        let length: Int64
+        var headerValue: String { "bytes=\(offset)-\(offset + length - 1)" }
+    }
+
+    private struct EncryptionSpec: Sendable {
+        let keyURL: URL
+        let explicitIV: Data?
+    }
+
+    private struct SegmentSpec: Sendable {
+        let index: Int
+        let sequenceNumber: UInt64
+        let url: URL
+        let byteRange: ByteRangeSpec?
+        let encryption: EncryptionSpec?
+    }
+
+    private struct InitSegmentSpec: Sendable {
+        let url: URL
+        let byteRange: ByteRangeSpec?
+    }
+
+    private struct ParsedMediaPlaylist {
+        let segments: [SegmentSpec]
+        let initSegment: InitSegmentSpec?
+    }
+
+    private struct SpeedSample {
+        let date: Foundation.Date
+        let bytes: Int64
+    }
+
+    private struct HLSJobState {
+        let id: UUID
+        let baseFileName: String
+        let tempDir: URL
+        let headers: [String: String]
+        let segments: [SegmentSpec]
+        let keyCache: [URL: Data]
+        let hasInitSegment: Bool
+        var pendingIndices: [Int]
+        var inFlightIndices: Set<Int>
+        var completedIndices: Set<Int>
+        var inFlightTasks: [Int: Task<Void, Never>]
+        var downloadedBytes: Int64
+        var speedWindow: [SpeedSample]
+        var lastPublishUptime: TimeInterval
+    }
+
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.httpMaximumConnectionsPerHost = 16
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60 * 60 * 6
+        return URLSession(configuration: config)
+    }()
+
+    private var jobsByID: [UUID: HLSJobState] = [:]
+    private var cancelledIDs: Set<UUID> = []
+    private var finalizingIDs: Set<UUID> = []
+    private var activeExportSessions: [UUID: AVAssetExportSession] = [:]
+    private var reservedDestinationPaths: Set<String> = []
+
+    var documentsDirectoryURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    var tempRootDirectoryURL: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("TeleGrabHLS", isDirectory: true)
+    }
+
+    init() {
+        UserDefaults.standard.register(defaults: [Self.outputFormatDefaultsKey: HLSOutputFormat.mp4.rawValue])
+        try? FileManager.default.removeItem(at: tempRootDirectoryURL)
+    }
+
+    func prepareForTermination() {
+        for job in jobsByID.values {
+            for task in job.inFlightTasks.values {
+                task.cancel()
+            }
+        }
+        for exportSession in activeExportSessions.values {
+            exportSession.cancelExport()
+        }
+        jobsByID.removeAll()
+        activeExportSessions.removeAll()
+        try? FileManager.default.removeItem(at: tempRootDirectoryURL)
+    }
+
+    private func tempDirectoryURL(for id: UUID) -> URL {
+        tempRootDirectoryURL.appendingPathComponent(id.uuidString, isDirectory: true)
+    }
+
+    private func segmentFileURL(tempDir: URL, index: Int) -> URL {
+        tempDir.appendingPathComponent(String(format: "seg_%06d.part", index))
+    }
+
+    private func initFileURL(tempDir: URL) -> URL {
+        tempDir.appendingPathComponent("init.part")
+    }
+
+    // MARK: - Public Download Controls
+
+    func startDownload(
+        from url: URL,
+        customFileName: String,
+        requestHeaders: [String: String] = [:],
+        manualKeyURLString: String = ""
+    ) async {
+        downloadErrorMessage = nil
+        isPreparingLink = true
+        defer { isPreparingLink = false }
+
+        let reservedHeaders: Set<String> = ["host", "content-length", "range", "if-range"]
+        let sanitizedHeaders = requestHeaders.filter { key, value in
+            !reservedHeaders.contains(key.lowercased()) && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        let cleanedManualKey = DownloadURLRouter.cleanInput(manualKeyURLString)
+        let manualKeyURL: URL?
+        if cleanedManualKey.isEmpty {
+            manualKeyURL = nil
+        } else if let parsedKey = URL(string: cleanedManualKey),
+                  let scheme = parsedKey.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = parsedKey.host, !host.isEmpty {
+            manualKeyURL = parsedKey
+        } else {
+            downloadErrorMessage = "Custom AES-128 key URL must be a valid http:// or https:// URL."
+            return
+        }
+
+        do {
+            let playlist = try await resolveMediaPlaylist(
+                url: url,
+                headers: sanitizedHeaders,
+                manualKeyURL: manualKeyURL,
+                depth: 0
+            )
+
+            guard !playlist.segments.isEmpty else {
+                throw makeError("No downloadable segments were found in the HLS playlist.")
+            }
+
+            // Fetch and validate all unique AES-128 keys upfront using the same request headers.
+            var keyCache: [URL: Data] = [:]
+            for segment in playlist.segments {
+                guard let keyURL = segment.encryption?.keyURL, keyCache[keyURL] == nil else {
+                    continue
+                }
+                let keyData = try await fetchData(from: keyURL, headers: sanitizedHeaders, byteRange: nil)
+                guard keyData.count == kCCKeySizeAES128 else {
+                    throw makeError("AES-128 key at \(keyURL.lastPathComponent) must be 16 bytes (received \(keyData.count)).")
+                }
+                keyCache[keyURL] = keyData
+            }
+
+            let downloadID = UUID()
+            let baseName = resolveBaseFileName(customInput: customFileName, sourceURL: url, fallbackID: downloadID)
+            let tempDir = tempDirectoryURL(for: downloadID)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+            var initialBytes: Int64 = 0
+            var hasInitSegment = false
+            if let initSpec = playlist.initSegment {
+                let initData = try await fetchData(from: initSpec.url, headers: sanitizedHeaders, byteRange: initSpec.byteRange)
+                try initData.write(to: initFileURL(tempDir: tempDir), options: .atomic)
+                initialBytes = Int64(initData.count)
+                hasInitSegment = true
+            }
+
+            let entry = HLSActiveDownload(
+                id: downloadID,
+                sourceURL: url,
+                fileName: baseName,
+                downloadedSegments: 0,
+                totalSegments: playlist.segments.count,
+                downloadedBytes: initialBytes,
+                speedBytesPerSecond: 0,
+                phase: .downloading
+            )
+
+            cancelledIDs.remove(downloadID)
+            jobsByID[downloadID] = HLSJobState(
+                id: downloadID,
+                baseFileName: baseName,
+                tempDir: tempDir,
+                headers: sanitizedHeaders,
+                segments: playlist.segments,
+                keyCache: keyCache,
+                hasInitSegment: hasInitSegment,
+                pendingIndices: Array(0..<playlist.segments.count),
+                inFlightIndices: [],
+                completedIndices: [],
+                inFlightTasks: [:],
+                downloadedBytes: initialBytes,
+                speedWindow: [],
+                lastPublishUptime: 0
+            )
+            activeDownloads.insert(entry, at: 0)
+            scheduleNextSegments(for: downloadID)
+        } catch {
+            downloadErrorMessage = "HLS error: \(error.localizedDescription)"
+        }
+    }
+
+    func togglePause(id: UUID) {
+        guard let index = activeDownloads.firstIndex(where: { $0.id == id }),
+              !finalizingIDs.contains(id),
+              var job = jobsByID[id]
+        else {
+            return
+        }
+
+        if activeDownloads[index].phase == .downloading {
+            activeDownloads[index].phase = .paused
+            activeDownloads[index].speedBytesPerSecond = 0
+            job.speedWindow = []
+
+            let inFlight = job.inFlightIndices
+            for task in job.inFlightTasks.values {
+                task.cancel()
+            }
+            job.inFlightTasks.removeAll()
+            job.inFlightIndices.removeAll()
+
+            // Return canceled in-flight segments to the front of pendingIndices; completed .part files stay in tmp/.
+            let requeue = inFlight.subtracting(job.completedIndices).sorted()
+            if !requeue.isEmpty {
+                job.pendingIndices = requeue + job.pendingIndices.filter { !inFlight.contains($0) }
+            }
+            jobsByID[id] = job
+        } else if activeDownloads[index].phase == .paused {
+            activeDownloads[index].phase = .downloading
+            job.speedWindow = []
+            jobsByID[id] = job
+            scheduleNextSegments(for: id)
+            if job.completedIndices.count == job.segments.count {
+                finalizeDownload(for: id)
+            }
+        }
+    }
+
+    func cancelDownload(id: UUID) {
+        cancelledIDs.insert(id)
+        if let job = jobsByID[id] {
+            for task in job.inFlightTasks.values {
+                task.cancel()
+            }
+        }
+        if let exportSession = activeExportSessions.removeValue(forKey: id) {
+            exportSession.cancelExport()
+        }
+        let tempDir = jobsByID[id]?.tempDir ?? tempDirectoryURL(for: id)
+        activeDownloads.removeAll { $0.id == id }
+        jobsByID.removeValue(forKey: id)
+        if !finalizingIDs.contains(id) {
+            try? FileManager.default.removeItem(at: tempDir)
+            cancelledIDs.remove(id)
+        }
+    }
+
+    // MARK: - Playlist Fetching & Parsing
+
+    private func resolveMediaPlaylist(
+        url: URL,
+        headers: [String: String],
+        manualKeyURL: URL?,
+        depth: Int
+    ) async throws -> ParsedMediaPlaylist {
+        guard depth <= 3 else {
+            throw makeError("Too many nested HLS master playlists.")
+        }
+
+        let (data, response) = try await performRequest(url: url, headers: headers, byteRange: nil)
+        let effectiveURL = response.url ?? url
+        let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        let hasStreamInf = lines.contains { $0.hasPrefix("#EXT-X-STREAM-INF") }
+        if !text.contains("#EXTM3U") && !hasStreamInf && !text.contains("#EXTINF") {
+            throw makeError("URL did not return a valid M3U8 playlist.")
+        }
+
+        if hasStreamInf {
+            var bestVariant: (bandwidth: Int64, url: URL)?
+            var pendingBandwidth: Int64?
+
+            for line in lines where !line.isEmpty {
+                if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                    let attrs = parseAttributeList(String(line.dropFirst("#EXT-X-STREAM-INF:".count)))
+                    let bw = attrs["BANDWIDTH"].flatMap { Int64($0) }
+                        ?? attrs["AVERAGE-BANDWIDTH"].flatMap { Int64($0) }
+                        ?? 0
+                    pendingBandwidth = bw
+                } else if line.hasPrefix("#") {
+                    continue
+                } else if let bw = pendingBandwidth {
+                    pendingBandwidth = nil
+                    if let variantURL = URL(string: line, relativeTo: effectiveURL)?.absoluteURL {
+                        if bestVariant == nil || bw > bestVariant!.bandwidth {
+                            bestVariant = (bw, variantURL)
+                        }
+                    }
+                }
+            }
+
+            guard let chosen = bestVariant else {
+                throw makeError("Master playlist contains no playable variant URLs.")
+            }
+
+            return try await resolveMediaPlaylist(
+                url: chosen.url,
+                headers: headers,
+                manualKeyURL: manualKeyURL,
+                depth: depth + 1
+            )
+        }
+
+        var mediaSequence: UInt64 = 0
+        var activeEncryption: EncryptionSpec?
+        var initSegment: InitSegmentSpec?
+        var pendingByteRange: ByteRangeSpec?
+        var lastByteRangeEnd: Int64 = 0
+        var segments: [SegmentSpec] = []
+
+        if let manualKeyURL {
+            activeEncryption = EncryptionSpec(keyURL: manualKeyURL, explicitIV: nil)
+        }
+
+        for line in lines where !line.isEmpty {
+            if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                let rawSeq = line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                mediaSequence = UInt64(rawSeq) ?? 0
+            } else if line.hasPrefix("#EXT-X-KEY:") {
+                let attrs = parseAttributeList(String(line.dropFirst("#EXT-X-KEY:".count)))
+                let method = (attrs["METHOD"] ?? "").uppercased()
+                if method == "NONE" {
+                    activeEncryption = manualKeyURL.map { EncryptionSpec(keyURL: $0, explicitIV: nil) }
+                } else if method == "AES-128" {
+                    let iv = attrs["IV"].flatMap { parseHexIV($0) }
+                    if let manualKeyURL {
+                        activeEncryption = EncryptionSpec(keyURL: manualKeyURL, explicitIV: iv)
+                    } else if let rawKeyURI = attrs["URI"],
+                              let keyURL = URL(string: rawKeyURI, relativeTo: effectiveURL)?.absoluteURL {
+                        activeEncryption = EncryptionSpec(keyURL: keyURL, explicitIV: iv)
+                    } else {
+                        throw makeError("Playlist specifies AES-128 encryption without a valid key URI.")
+                    }
+                } else if !method.isEmpty {
+                    throw makeError("This HLS stream uses DRM encryption (\(method)), which cannot be decrypted natively.")
+                }
+            } else if line.hasPrefix("#EXT-X-MAP:") {
+                let attrs = parseAttributeList(String(line.dropFirst("#EXT-X-MAP:".count)))
+                if let rawURI = attrs["URI"],
+                   let mapURL = URL(string: rawURI, relativeTo: effectiveURL)?.absoluteURL {
+                    let mapRange = attrs["BYTERANGE"].flatMap { parseByteRange($0, fallbackOffset: 0) }
+                    initSegment = InitSegmentSpec(url: mapURL, byteRange: mapRange)
+                }
+            } else if line.hasPrefix("#EXT-X-BYTERANGE:") {
+                let spec = String(line.dropFirst("#EXT-X-BYTERANGE:".count))
+                if let parsedRange = parseByteRange(spec, fallbackOffset: lastByteRangeEnd) {
+                    pendingByteRange = parsedRange
+                    lastByteRangeEnd = parsedRange.offset + parsedRange.length
+                }
+            } else if line.hasPrefix("#") {
+                continue
+            } else {
+                guard let segURL = URL(string: line, relativeTo: effectiveURL)?.absoluteURL else {
+                    continue
+                }
+                let index = segments.count
+                let seqNum = mediaSequence + UInt64(index)
+                segments.append(
+                    SegmentSpec(
+                        index: index,
+                        sequenceNumber: seqNum,
+                        url: segURL,
+                        byteRange: pendingByteRange,
+                        encryption: activeEncryption
+                    )
+                )
+                pendingByteRange = nil
+            }
+        }
+
+        return ParsedMediaPlaylist(segments: segments, initSegment: initSegment)
+    }
+
+    private func parseAttributeList(_ raw: String) -> [String: String] {
+        var result: [String: String] = [:]
+        var index = raw.startIndex
+
+        while index < raw.endIndex {
+            while index < raw.endIndex && (raw[index] == "," || raw[index] == " ") {
+                index = raw.index(after: index)
+            }
+            let keyStart = index
+            while index < raw.endIndex && raw[index] != "=" && raw[index] != "," {
+                index = raw.index(after: index)
+            }
+            let key = String(raw[keyStart..<index]).trimmingCharacters(in: .whitespaces).uppercased()
+            guard index < raw.endIndex, raw[index] == "=" else {
+                continue
+            }
+            index = raw.index(after: index)
+
+            let value: String
+            if index < raw.endIndex && raw[index] == "\"" {
+                index = raw.index(after: index)
+                let valStart = index
+                while index < raw.endIndex && raw[index] != "\"" {
+                    index = raw.index(after: index)
+                }
+                value = String(raw[valStart..<index])
+                if index < raw.endIndex {
+                    index = raw.index(after: index)
+                }
+            } else {
+                let valStart = index
+                while index < raw.endIndex && raw[index] != "," {
+                    index = raw.index(after: index)
+                }
+                value = String(raw[valStart..<index]).trimmingCharacters(in: .whitespaces)
+            }
+
+            if !key.isEmpty {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    private func parseByteRange(_ raw: String, fallbackOffset: Int64) -> ByteRangeSpec? {
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "@")
+        guard let lenStr = parts.first, let length = Int64(lenStr), length > 0 else {
+            return nil
+        }
+        let offset: Int64
+        if parts.count >= 2, let parsedOffset = Int64(parts[1]), parsedOffset >= 0 {
+            offset = parsedOffset
+        } else {
+            offset = fallbackOffset
+        }
+        return ByteRangeSpec(offset: offset, length: length)
+    }
+
+    private func parseHexIV(_ raw: String) -> Data? {
+        var hex = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hex.lowercased().hasPrefix("0x") {
+            hex.removeFirst(2)
+        }
+        guard !hex.isEmpty, hex.count <= 32 else { return nil }
+        if hex.count < 32 {
+            hex = String(repeating: "0", count: 32 - hex.count) + hex
+        }
+        var data = Data(capacity: 16)
+        var i = hex.startIndex
+        while i < hex.endIndex {
+            let next = hex.index(i, offsetBy: 2)
+            guard let byte = UInt8(hex[i..<next], radix: 16) else { return nil }
+            data.append(byte)
+            i = next
+        }
+        return data.count == 16 ? data : nil
+    }
+
+    // MARK: - Concurrent Segment Workers & AES-128 Decryption
+
+    private func scheduleNextSegments(for id: UUID) {
+        guard !cancelledIDs.contains(id),
+              !finalizingIDs.contains(id),
+              let itemIndex = activeDownloads.firstIndex(where: { $0.id == id }),
+              activeDownloads[itemIndex].phase == .downloading,
+              var job = jobsByID[id]
+        else {
+            return
+        }
+
+        while job.inFlightIndices.count < Self.maxConcurrentWorkers, !job.pendingIndices.isEmpty {
+            let segIndex = job.pendingIndices.removeFirst()
+            guard !job.completedIndices.contains(segIndex),
+                  !job.inFlightIndices.contains(segIndex)
+            else {
+                continue
+            }
+
+            let segment = job.segments[segIndex]
+            let partURL = segmentFileURL(tempDir: job.tempDir, index: segIndex)
+            let headers = job.headers
+            let keyData = segment.encryption.flatMap { job.keyCache[$0.keyURL] }
+            let urlSession = session
+
+            job.inFlightIndices.insert(segIndex)
+            let task = Task { [weak self] in
+                do {
+                    var bytes = try await Self.downloadSegmentWithRetry(
+                        session: urlSession,
+                        segment: segment,
+                        headers: headers,
+                        maxRetries: Self.maxSegmentRetries
+                    )
+                    if Task.isCancelled { return }
+
+                    if let enc = segment.encryption {
+                        guard let keyData else {
+                            throw NSError(
+                                domain: "HLSDownloadManager",
+                                code: -2,
+                                userInfo: [NSLocalizedDescriptionKey: "Missing AES-128 key for segment \(segIndex + 1)."]
+                            )
+                        }
+                        let iv = enc.explicitIV ?? Self.makeSequenceIV(segment.sequenceNumber)
+                        bytes = try Self.decryptAES128CBC(data: bytes, key: keyData, iv: iv)
+                    }
+
+                    if Task.isCancelled { return }
+                    try bytes.write(to: partURL, options: .atomic)
+                    let writtenSize = Int64(bytes.count)
+
+                    await MainActor.run { [weak self] in
+                        self?.handleSegmentSucceeded(id: id, segmentIndex: segIndex, bytesWritten: writtenSize)
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                    let reason = error.localizedDescription
+                    await MainActor.run { [weak self] in
+                        self?.handleSegmentFailed(id: id, segmentIndex: segIndex, reason: reason)
+                    }
+                }
+            }
+            job.inFlightTasks[segIndex] = task
+        }
+
+        jobsByID[id] = job
+    }
+
+    private func handleSegmentSucceeded(id: UUID, segmentIndex: Int, bytesWritten: Int64) {
+        guard !cancelledIDs.contains(id),
+              var job = jobsByID[id],
+              let activeIndex = activeDownloads.firstIndex(where: { $0.id == id })
+        else {
+            return
+        }
+
+        job.inFlightTasks.removeValue(forKey: segmentIndex)
+        job.inFlightIndices.remove(segmentIndex)
+        if job.completedIndices.insert(segmentIndex).inserted {
+            job.downloadedBytes += max(0, bytesWritten)
+        }
+
+        let isComplete = job.completedIndices.count == job.segments.count
+        let now = Foundation.Date()
+        var window = job.speedWindow
+        if let last = window.last, job.downloadedBytes < last.bytes || now.timeIntervalSince(last.date) > 5.0 {
+            window = []
+        }
+        window.append(SpeedSample(date: now, bytes: job.downloadedBytes))
+        window = window.filter { now.timeIntervalSince($0.date) <= 3.0 }
+        job.speedWindow = window
+
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let shouldPublish = isComplete || (nowUptime - job.lastPublishUptime >= 0.2)
+        if shouldPublish {
+            job.lastPublishUptime = nowUptime
+            var updated = activeDownloads[activeIndex]
+            updated.downloadedSegments = job.completedIndices.count
+            updated.downloadedBytes = job.downloadedBytes
+            if updated.phase == .downloading, let first = window.first {
+                let elapsed = now.timeIntervalSince(first.date)
+                if elapsed >= 0.25 {
+                    updated.speedBytesPerSecond = Double(max(0, job.downloadedBytes - first.bytes)) / elapsed
+                }
+            }
+            activeDownloads[activeIndex] = updated
+        }
+
+        jobsByID[id] = job
+
+        if isComplete {
+            finalizeDownload(for: id)
+        } else {
+            scheduleNextSegments(for: id)
+        }
+    }
+
+    private func handleSegmentFailed(id: UUID, segmentIndex: Int, reason: String) {
+        guard !cancelledIDs.contains(id),
+              var job = jobsByID[id],
+              let activeIndex = activeDownloads.firstIndex(where: { $0.id == id }),
+              activeDownloads[activeIndex].phase == .downloading
+        else {
+            return
+        }
+
+        // Pause cleanly and keep completed .part files so the user can resume when connectivity returns.
+        let inFlight = job.inFlightIndices
+        for task in job.inFlightTasks.values {
+            task.cancel()
+        }
+        job.inFlightTasks.removeAll()
+        job.inFlightIndices.removeAll()
+
+        let requeue = inFlight.subtracting(job.completedIndices).sorted()
+        if !requeue.isEmpty {
+            job.pendingIndices = requeue + job.pendingIndices.filter { !inFlight.contains($0) }
+        }
+        job.speedWindow = []
+        jobsByID[id] = job
+
+        activeDownloads[activeIndex].phase = .paused
+        activeDownloads[activeIndex].speedBytesPerSecond = 0
+        downloadErrorMessage = "HLS segment \(segmentIndex + 1) failed (\(reason)). Paused — tap resume to retry."
+    }
+
+    // MARK: - Merge & Auto-Export to Real MP4 (with TS Fallback)
+
+    private func finalizeDownload(for id: UUID) {
+        guard !cancelledIDs.contains(id),
+              finalizingIDs.insert(id).inserted,
+              let job = jobsByID[id],
+              let activeIndex = activeDownloads.firstIndex(where: { $0.id == id })
+        else {
+            return
+        }
+
+        activeDownloads[activeIndex].phase = .merging
+        activeDownloads[activeIndex].speedBytesPerSecond = 0
+
+        let preferredRaw = UserDefaults.standard.string(forKey: Self.outputFormatDefaultsKey) ?? HLSOutputFormat.mp4.rawValue
+        let preferredFormat = HLSOutputFormat(rawValue: preferredRaw) ?? .mp4
+
+        let tempDir = job.tempDir
+        let segmentCount = job.segments.count
+        let hasInitSegment = job.hasInitSegment
+        let mergedExt = hasInitSegment ? "mp4" : "ts"
+        let mergedURL = tempDir.appendingPathComponent("merged.\(mergedExt)")
+        let remuxedURL = tempDir.appendingPathComponent("remuxed.mp4")
+        let baseFileName = job.baseFileName
+        let bufferSize = Self.mergeBufferBytes
+        let initPartURL = initFileURL(tempDir: tempDir)
+        let orderedPartURLs = (0..<segmentCount).map { segmentFileURL(tempDir: tempDir, index: $0) }
+
+        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "TeleGrabHLSFinalize") {
+            if bgTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
+                bgTaskID = .invalid
+            }
+        }
+
+        Task { @MainActor [weak self] in
+            defer {
+                if bgTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskID)
+                    bgTaskID = .invalid
+                }
+            }
+
+            do {
+                try await Task.detached(priority: .utility) {
+                    let fm = FileManager.default
+                    try? fm.removeItem(at: mergedURL)
+                    guard fm.createFile(atPath: mergedURL.path, contents: nil) else {
+                        throw CocoaError(.fileWriteUnknown)
+                    }
+
+                    let outputHandle = try FileHandle(forWritingTo: mergedURL)
+                    var outputClosed = false
+                    defer {
+                        if !outputClosed {
+                            try? outputHandle.close()
+                        }
+                    }
+
+                    func appendPart(at partURL: URL) throws {
+                        guard fm.fileExists(atPath: partURL.path) else {
+                            throw CocoaError(.fileReadNoSuchFile)
+                        }
+                        let inputHandle = try FileHandle(forReadingFrom: partURL)
+                        defer { try? inputHandle.close() }
+                        while true {
+                            let shouldBreak: Bool = try autoreleasepool {
+                                let data = try inputHandle.read(upToCount: bufferSize) ?? Data()
+                                if data.isEmpty { return true }
+                                try outputHandle.write(contentsOf: data)
+                                return false
+                            }
+                            if shouldBreak { break }
+                        }
+                        try outputHandle.synchronize()
+                        try? fm.removeItem(at: partURL)
+                    }
+
+                    if hasInitSegment && fm.fileExists(atPath: initPartURL.path) {
+                        try appendPart(at: initPartURL)
+                    }
+                    for partURL in orderedPartURLs {
+                        try appendPart(at: partURL)
+                    }
+
+                    try outputHandle.synchronize()
+                    try outputHandle.close()
+                    outputClosed = true
+                }.value
+
+                guard let self else { return }
+                if self.cancelledIDs.contains(id) {
+                    self.cleanupFinalization(id: id, tempDir: tempDir)
+                    return
+                }
+
+                var finalTempURL = mergedURL
+                var finalExt = mergedExt
+
+                // Remux TS to a real MP4 container using passthrough when requested and supported.
+                if preferredFormat == .mp4 && !hasInitSegment {
+                    if let idx = self.activeDownloads.firstIndex(where: { $0.id == id }) {
+                        self.activeDownloads[idx].phase = .converting
+                    }
+
+                    let asset = AVURLAsset(url: mergedURL)
+                    if let exportSession = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough),
+                       exportSession.supportedFileTypes.contains(.mp4) {
+                        try? FileManager.default.removeItem(at: remuxedURL)
+                        exportSession.outputURL = remuxedURL
+                        exportSession.outputFileType = .mp4
+                        exportSession.shouldOptimizeForNetworkUse = true
+                        self.activeExportSessions[id] = exportSession
+
+                        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                            exportSession.exportAsynchronously {
+                                continuation.resume()
+                            }
+                        }
+
+                        self.activeExportSessions.removeValue(forKey: id)
+                        if self.cancelledIDs.contains(id) {
+                            self.cleanupFinalization(id: id, tempDir: tempDir)
+                            return
+                        }
+
+                        let remuxSize = ((try? FileManager.default.attributesOfItem(atPath: remuxedURL.path)[.size]) as? NSNumber)?.int64Value ?? 0
+                        if exportSession.status == .completed && remuxSize > 0 {
+                            finalTempURL = remuxedURL
+                            finalExt = "mp4"
+                        } else {
+                            // Graceful fallback: keep valid merged .ts file rather than blindly renaming.
+                            try? FileManager.default.removeItem(at: remuxedURL)
+                            finalTempURL = mergedURL
+                            finalExt = "ts"
+                        }
+                    }
+                }
+
+                let targetFileName = "\(baseFileName).\(finalExt)"
+                let destinationURL = self.uniqueDestinationURL(for: targetFileName)
+                self.reservedDestinationPaths.insert(destinationURL.path)
+                defer { self.reservedDestinationPaths.remove(destinationURL.path) }
+
+                try FileManager.default.moveItem(at: finalTempURL, to: destinationURL)
+                try? FileManager.default.setAttributes(
+                    [.modificationDate: Foundation.Date()],
+                    ofItemAtPath: destinationURL.path
+                )
+
+                self.cleanupFinalization(id: id, tempDir: tempDir)
+                self.onDownloadCompleted?()
+            } catch {
+                guard let self else { return }
+                let wasCancelled = self.cancelledIDs.contains(id)
+                self.cleanupFinalization(id: id, tempDir: tempDir)
+                if !wasCancelled {
+                    self.downloadErrorMessage = "Failed to finalize HLS download: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func cleanupFinalization(id: UUID, tempDir: URL) {
+        activeExportSessions.removeValue(forKey: id)
+        finalizingIDs.remove(id)
+        cancelledIDs.remove(id)
+        jobsByID.removeValue(forKey: id)
+        activeDownloads.removeAll { $0.id == id }
+        try? FileManager.default.removeItem(at: tempDir)
+    }
+
+    // MARK: - Networking & Crypto Helpers
+
+    private func performRequest(
+        url: URL,
+        headers: [String: String],
+        byteRange: ByteRangeSpec?
+    ) async throws -> (Data, HTTPURLResponse) {
+        var request = URLRequest(url: url)
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        if let byteRange {
+            request.setValue(byteRange.headerValue, forHTTPHeaderField: "Range")
+        }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw makeError("Unexpected non-HTTP response for \(url.lastPathComponent).")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw makeError("Server returned HTTP \(http.statusCode) for \(url.lastPathComponent).")
+        }
+        return (data, http)
+    }
+
+    private func fetchData(
+        from url: URL,
+        headers: [String: String],
+        byteRange: ByteRangeSpec?
+    ) async throws -> Data {
+        let (data, _) = try await performRequest(url: url, headers: headers, byteRange: byteRange)
+        return data
+    }
+
+    private nonisolated static func downloadSegmentWithRetry(
+        session: URLSession,
+        segment: SegmentSpec,
+        headers: [String: String],
+        maxRetries: Int
+    ) async throws -> Data {
+        var lastError: Swift.Error?
+        for attempt in 0...maxRetries {
+            if Task.isCancelled { throw CancellationError() }
+            do {
+                var request = URLRequest(url: segment.url)
+                for (field, value) in headers {
+                    request.setValue(value, forHTTPHeaderField: field)
+                }
+                if let byteRange = segment.byteRange {
+                    request.setValue(byteRange.headerValue, forHTTPHeaderField: "Range")
+                }
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                let (data, response) = try await session.data(for: request)
+                if let http = response as? HTTPURLResponse {
+                    guard (200...299).contains(http.statusCode) else {
+                        let statusErr = NSError(
+                            domain: "HLSDownloadManager",
+                            code: http.statusCode,
+                            userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
+                        )
+                        if (500...599).contains(http.statusCode) || http.statusCode == 429 {
+                            lastError = statusErr
+                            if attempt < maxRetries {
+                                let delay = UInt64(pow(2.0, Double(attempt))) * 1_000_000_000
+                                try? await Task.sleep(nanoseconds: delay)
+                                continue
+                            }
+                        }
+                        throw statusErr
+                    }
+                }
+                return data
+            } catch {
+                if Task.isCancelled || error is CancellationError {
+                    throw CancellationError()
+                }
+                lastError = error
+                if attempt < maxRetries {
+                    let delay = UInt64(pow(2.0, Double(attempt))) * 1_000_000_000
+                    try? await Task.sleep(nanoseconds: delay)
+                    continue
+                }
+            }
+        }
+        throw lastError ?? NSError(
+            domain: "HLSDownloadManager",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "Segment download failed."]
+        )
+    }
+
+    private nonisolated static func makeSequenceIV(_ sequence: UInt64) -> Data {
+        var iv = Data(count: 16)
+        var bigEndian = sequence.bigEndian
+        withUnsafeBytes(of: &bigEndian) { bytes in
+            iv.replaceSubrange(8..<16, with: bytes)
+        }
+        return iv
+    }
+
+    private nonisolated static func decryptAES128CBC(
+        data: Data,
+        key: Data,
+        iv: Data
+    ) throws -> Data {
+        guard key.count == kCCKeySizeAES128, iv.count == kCCBlockSizeAES128 else {
+            throw NSError(
+                domain: "HLSDownloadManager",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid AES-128 key or IV length."]
+            )
+        }
+        let outCapacity = data.count + kCCBlockSizeAES128
+        var outBuffer = Data(count: outCapacity)
+        var numBytesDecrypted: size_t = 0
+
+        let status: CCCryptorStatus = outBuffer.withUnsafeMutableBytes { outBytes in
+            data.withUnsafeBytes { dataBytes in
+                key.withUnsafeBytes { keyBytes in
+                    iv.withUnsafeBytes { ivBytes in
+                        CCCrypt(
+                            CCOperation(kCCDecrypt),
+                            CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding),
+                            keyBytes.baseAddress,
+                            key.count,
+                            ivBytes.baseAddress,
+                            dataBytes.baseAddress,
+                            data.count,
+                            outBytes.baseAddress,
+                            outCapacity,
+                            &numBytesDecrypted
+                        )
+                    }
+                }
+            }
+        }
+
+        guard status == kCCSuccess else {
+            throw NSError(
+                domain: "HLSDownloadManager",
+                code: Int(status),
+                userInfo: [NSLocalizedDescriptionKey: "AES-128 decryption failed (code \(status))."]
+            )
+        }
+        outBuffer.removeSubrange(numBytesDecrypted..<outBuffer.count)
+        return outBuffer
+    }
+
+    private func resolveBaseFileName(customInput: String, sourceURL: URL, fallbackID: UUID) -> String {
+        let stripKnownExt: (String) -> String = { raw in
+            let sanitized = TeleGrabFormatters.sanitizeFileName(raw)
+            let ext = (sanitized as NSString).pathExtension.lowercased()
+            if ["m3u8", "ts", "mp4", "m4s"].contains(ext) {
+                return TeleGrabFormatters.sanitizeFileName((sanitized as NSString).deletingPathExtension)
+            }
+            return sanitized
+        }
+
+        let customClean = stripKnownExt(customInput)
+        if !customClean.isEmpty {
+            return customClean
+        }
+
+        let rawLeaf = sourceURL.lastPathComponent.removingPercentEncoding ?? sourceURL.lastPathComponent
+        let urlClean = stripKnownExt(rawLeaf).lowercased()
+        let genericNames: Set<String> = ["", "index", "master", "playlist", "stream", "video", "manifest", "chunklist"]
+        if !genericNames.contains(urlClean) {
+            return stripKnownExt(rawLeaf)
+        }
+
+        let hostStem = (sourceURL.host ?? "hls")
+            .replacingOccurrences(of: "www.", with: "")
+            .split(separator: ".")
+            .first
+            .map(String.init) ?? "hls"
+        let cleanHost = TeleGrabFormatters.sanitizeFileName(hostStem)
+        let prefix = cleanHost.isEmpty ? "hls" : cleanHost
+        return "\(prefix)_video_\(fallbackID.uuidString.prefix(6))"
+    }
+
+    private func uniqueDestinationURL(for fileName: String) -> URL {
+        let nsName = fileName as NSString
+        let baseName = nsName.deletingPathExtension
+        let ext = nsName.pathExtension
+
+        var candidate = documentsDirectoryURL.appendingPathComponent(fileName)
+        var counter = 1
+
+        while FileManager.default.fileExists(atPath: candidate.path)
+                || reservedDestinationPaths.contains(candidate.path) {
+            let nextName = ext.isEmpty ? "\(baseName) (\(counter))" : "\(baseName) (\(counter)).\(ext)"
+            candidate = documentsDirectoryURL.appendingPathComponent(nextName)
+            counter += 1
+        }
+        return candidate
+    }
+
+    private func makeError(_ message: String) -> NSError {
+        NSError(
+            domain: "HLSDownloadManager",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
+    }
+}
+
 // MARK: - Design System Tokens
 
 enum TeleGrabTheme {
@@ -2560,6 +3689,7 @@ enum TeleGrabTab: Hashable {
 struct ContentView: View {
     @EnvironmentObject private var manager: TeleGrabManager
     @EnvironmentObject private var httpManager: MultiThreadDownloadManager
+    @EnvironmentObject private var hlsManager: HLSDownloadManager
     @EnvironmentObject private var webController: WebBrowserController
 
     @State private var selectedTab: TeleGrabTab = .downloader
@@ -2594,6 +3724,9 @@ struct ContentView: View {
         }
         .onAppear {
             httpManager.onDownloadCompleted = {
+                manager.refreshCompletedFiles()
+            }
+            hlsManager.onDownloadCompleted = {
                 manager.refreshCompletedFiles()
             }
         }
@@ -2687,6 +3820,7 @@ private struct TeleGrabTabBar: View {
 private struct DownloaderTabView: View {
     @EnvironmentObject private var manager: TeleGrabManager
     @EnvironmentObject private var httpManager: MultiThreadDownloadManager
+    @EnvironmentObject private var hlsManager: HLSDownloadManager
 
     @Binding var selectedTab: TeleGrabTab
     @Binding var playingItem: CompletedDownload?
@@ -2694,15 +3828,21 @@ private struct DownloaderTabView: View {
 
     @State private var urlText: String = ""
     @State private var customFilename: String = ""
+    @State private var customAESKeyURL: String = ""
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {
         case url
         case customFilename
+        case aesKeyURL
+    }
+
+    private var currentRoute: DownloadLinkRoute {
+        DownloadURLRouter.classify(urlText)
     }
 
     private var isSubmitting: Bool {
-        manager.isResolvingLink || httpManager.isPreparingLink
+        manager.isResolvingLink || httpManager.isPreparingLink || hlsManager.isPreparingLink
     }
 
     private var ctaButtonTitle: String {
@@ -2712,9 +3852,14 @@ private struct DownloaderTabView: View {
         if httpManager.isPreparingLink {
             return "Inspecting URL..."
         }
-        switch DownloadURLRouter.classify(urlText) {
+        if hlsManager.isPreparingLink {
+            return "Parsing HLS playlist..."
+        }
+        switch currentRoute {
         case .telegram:
             return "Download from Telegram"
+        case .hls:
+            return "Download HLS Stream"
         case .http:
             return "Download File"
         case .invalid:
@@ -2723,11 +3868,11 @@ private struct DownloaderTabView: View {
     }
 
     private var activeDownloadCount: Int {
-        manager.activeDownloads.count + httpManager.activeDownloads.count
+        manager.activeDownloads.count + httpManager.activeDownloads.count + hlsManager.activeDownloads.count
     }
 
     private var activeErrorMessage: String? {
-        manager.downloadErrorMessage ?? httpManager.downloadErrorMessage
+        manager.downloadErrorMessage ?? httpManager.downloadErrorMessage ?? hlsManager.downloadErrorMessage
     }
 
     var body: some View {
@@ -2830,7 +3975,7 @@ private struct DownloaderTabView: View {
                 TextField(
                     "",
                     text: $urlText,
-                    prompt: SwiftUI.Text("Paste t.me/... or https://... link here")
+                    prompt: SwiftUI.Text("Paste t.me/..., https://..., or .m3u8 link")
                         .foregroundColor(TeleGrabTheme.textTertiary)
                 )
                 .font(.system(size: 15, weight: .regular))
@@ -2901,6 +4046,36 @@ private struct DownloaderTabView: View {
                     )
             )
 
+            // Optional manual AES-128 key URL override for HLS streams
+            if case .hls = currentRoute {
+                TextField(
+                    "",
+                    text: $customAESKeyURL,
+                    prompt: SwiftUI.Text("Custom AES-128 key URL (optional)")
+                        .foregroundColor(TeleGrabTheme.textTertiary)
+                )
+                .font(.system(size: 14, weight: .regular))
+                .foregroundColor(TeleGrabTheme.textPrimary)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .focused($focusedField, equals: .aesKeyURL)
+                .frame(minHeight: 44)
+                .padding(.horizontal, TeleGrabTheme.spaceMD)
+                .background(
+                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                        .fill(TeleGrabTheme.surfaceInput)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                .stroke(
+                                    focusedField == .aesKeyURL ? TeleGrabTheme.statusAmber : TeleGrabTheme.borderSubtle,
+                                    lineWidth: 1
+                                )
+                        )
+                )
+            }
+
             // Primary CTA
             Button {
                 triggerDownload()
@@ -2938,6 +4113,7 @@ private struct DownloaderTabView: View {
                     onDismiss: {
                         manager.downloadErrorMessage = nil
                         httpManager.downloadErrorMessage = nil
+                        hlsManager.downloadErrorMessage = nil
                     }
                 )
             }
@@ -2961,6 +4137,24 @@ private struct DownloaderTabView: View {
                 EmptyStateCard(text: "No active downloads")
             } else {
                 VStack(spacing: TeleGrabTheme.spaceMD) {
+                    ForEach(hlsManager.activeDownloads) { item in
+                        ActiveDownloadCard(
+                            fileName: item.fileName,
+                            detailText: item.detailText,
+                            progress: item.progress,
+                            percentText: item.percentText,
+                            isPaused: item.isPaused,
+                            isPauseDisabled: item.isFinalizing,
+                            sourceBadge: .hls(totalSegments: item.totalSegments),
+                            onTogglePause: {
+                                hlsManager.togglePause(id: item.id)
+                            },
+                            onCancel: {
+                                hlsManager.cancelDownload(id: item.id)
+                            }
+                        )
+                    }
+
                     ForEach(httpManager.activeDownloads) { item in
                         ActiveDownloadCard(
                             fileName: item.fileName,
@@ -3038,7 +4232,7 @@ private struct DownloaderTabView: View {
 
     private func pasteFromClipboard() {
         if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
-            urlText = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+            urlText = DownloadURLRouter.cleanInput(pasted)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
     }
@@ -3047,10 +4241,12 @@ private struct DownloaderTabView: View {
         focusedField = nil
         manager.downloadErrorMessage = nil
         httpManager.downloadErrorMessage = nil
+        hlsManager.downloadErrorMessage = nil
 
-        let currentLink = urlText
+        let cleanedLink = DownloadURLRouter.cleanInput(urlText)
         let currentName = customFilename
-        let route = DownloadURLRouter.classify(currentLink)
+        let currentAESKey = customAESKeyURL
+        let route = DownloadURLRouter.classify(cleanedLink)
 
         switch route {
         case .telegram(let tgLink):
@@ -3059,6 +4255,21 @@ private struct DownloaderTabView: View {
                 if manager.downloadErrorMessage == nil {
                     urlText = ""
                     customFilename = ""
+                    customAESKeyURL = ""
+                }
+            }
+
+        case .hls(let hlsURL):
+            Task {
+                await hlsManager.startDownload(
+                    from: hlsURL,
+                    customFileName: currentName,
+                    manualKeyURLString: currentAESKey
+                )
+                if hlsManager.downloadErrorMessage == nil {
+                    urlText = ""
+                    customFilename = ""
+                    customAESKeyURL = ""
                 }
             }
 
@@ -3068,11 +4279,12 @@ private struct DownloaderTabView: View {
                 if httpManager.downloadErrorMessage == nil {
                     urlText = ""
                     customFilename = ""
+                    customAESKeyURL = ""
                 }
             }
 
         case .invalid:
-            httpManager.downloadErrorMessage = "Enter a valid t.me/... link or direct http:// / https:// file URL."
+            httpManager.downloadErrorMessage = "Enter a valid t.me/... link, .m3u8 playlist URL, or direct http:// / https:// file URL."
         }
     }
 }
@@ -3120,6 +4332,7 @@ private struct EmptyStateCard: View {
 private enum DownloadSourceBadge: Equatable {
     case telegram
     case http(threads: Int, isRanged: Bool)
+    case hls(totalSegments: Int)
 
     var label: String {
         switch self {
@@ -3127,6 +4340,8 @@ private enum DownloadSourceBadge: Equatable {
             return "TG"
         case .http(let threads, let isRanged):
             return (isRanged && threads > 1) ? "HTTP · \(threads)T" : "HTTP · 1T"
+        case .hls(let totalSegments):
+            return totalSegments > 0 ? "HLS · \(totalSegments) segs" : "HLS"
         }
     }
 
@@ -3136,6 +4351,8 @@ private enum DownloadSourceBadge: Equatable {
             return TeleGrabTheme.accentBlue
         case .http:
             return TeleGrabTheme.statusGreen
+        case .hls:
+            return TeleGrabTheme.statusAmber
         }
     }
 
@@ -3145,6 +4362,8 @@ private enum DownloadSourceBadge: Equatable {
             return TeleGrabTheme.accentBlueTint
         case .http:
             return TeleGrabTheme.statusGreenBg
+        case .hls:
+            return TeleGrabTheme.statusAmberBg
         }
     }
 }
@@ -3365,6 +4584,10 @@ private struct CompletedDownloadCard: View {
 
 private struct SettingsTabView: View {
     @EnvironmentObject private var manager: TeleGrabManager
+    @EnvironmentObject private var webController: WebBrowserController
+
+    @AppStorage("webAdBlockEnabled") private var webAdBlockEnabled: Bool = true
+    @AppStorage("hlsOutputFormat") private var hlsOutputFormatRaw: String = HLSOutputFormat.mp4.rawValue
 
     @State private var phoneInput: String = ""
     @State private var codeInput: String = ""
@@ -3395,6 +4618,8 @@ private struct SettingsTabView: View {
                 VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSection) {
                     telegramAccountSection
                     apiCredentialsSection
+                    hlsDownloadsSection
+                    webBrowserSection
                     storageSection
                 }
                 .padding(.horizontal, TeleGrabTheme.spaceLG)
@@ -3759,6 +4984,80 @@ private struct SettingsTabView: View {
                     }
                 }
                 .padding(TeleGrabTheme.spaceMD)
+            }
+            .groupedCardStyle()
+        }
+    }
+
+    private var hlsDownloadsSection: some View {
+        VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSM) {
+            settingsSectionHeading("HLS DOWNLOADS")
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: TeleGrabTheme.spaceMD) {
+                    SwiftUI.Text("HLS Output Format")
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundColor(TeleGrabTheme.textPrimary)
+
+                    Spacer()
+
+                    Picker("HLS Output Format", selection: $hlsOutputFormatRaw) {
+                        ForEach(HLSOutputFormat.allCases) { format in
+                            SwiftUI.Text(format.displayName).tag(format.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 120)
+                }
+                .padding(.horizontal, TeleGrabTheme.spaceLG)
+                .padding(.vertical, TeleGrabTheme.spaceMD)
+
+                cardDivider
+
+                SwiftUI.Text("Remuxes HLS streams to MP4 via passthrough; falls back to TS if incompatible.")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundColor(TeleGrabTheme.textSecondary)
+                    .padding(.horizontal, TeleGrabTheme.spaceLG)
+                    .padding(.vertical, TeleGrabTheme.spaceMD)
+            }
+            .groupedCardStyle()
+        }
+    }
+
+    private var webBrowserSection: some View {
+        VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSM) {
+            settingsSectionHeading("WEB BROWSER")
+
+            VStack(alignment: .leading, spacing: 0) {
+                Toggle(
+                    isOn: Binding(
+                        get: { webAdBlockEnabled },
+                        set: { newValue in
+                            webAdBlockEnabled = newValue
+                            webController.setAdBlockEnabled(newValue, reloadIfLoaded: true)
+                        }
+                    )
+                ) {
+                    HStack(spacing: TeleGrabTheme.spaceSM) {
+                        Image(systemName: webAdBlockEnabled ? "shield.fill" : "shield.slash")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(webAdBlockEnabled ? TeleGrabTheme.accentBlue : TeleGrabTheme.textSecondary)
+                        SwiftUI.Text("Ad & Popup Blocker")
+                            .font(.system(size: 15, weight: .regular))
+                            .foregroundColor(TeleGrabTheme.textPrimary)
+                    }
+                }
+                .tint(TeleGrabTheme.primaryBlue)
+                .padding(.horizontal, TeleGrabTheme.spaceLG)
+                .padding(.vertical, TeleGrabTheme.spaceMD)
+
+                cardDivider
+
+                SwiftUI.Text("Blocks ad networks, trackers, overlays, and popunders without affecting video sniffing.")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundColor(TeleGrabTheme.textSecondary)
+                    .padding(.horizontal, TeleGrabTheme.spaceLG)
+                    .padding(.vertical, TeleGrabTheme.spaceMD)
             }
             .groupedCardStyle()
         }
@@ -4488,8 +5787,117 @@ private enum WebSnifferScripts {
 """#
 }
 
+private enum WebAdBlockerRules {
+    static let ruleListIdentifier = "TeleGrabAdBlockRulesV1"
+
+    static let blockedDomains: [String] = [
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "adservice.google.com",
+        "googletagmanager.com",
+        "google-analytics.com",
+        "taboola.com",
+        "outbrain.com",
+        "popads.net",
+        "popcash.net",
+        "propellerads.com",
+        "exoclick.com",
+        "exosrv.com",
+        "juicyads.com",
+        "adsterra.com",
+        "highperformanceformat.com",
+        "profitablegate.com",
+        "onclickads.net",
+        "trafficjunky.net",
+        "trafficstars.com",
+        "mgid.com",
+        "revcontent.com",
+        "criteo.com",
+        "criteo.net",
+        "amazon-adsystem.com",
+        "adnxs.com",
+        "rubiconproject.com",
+        "pubmatic.com",
+        "openx.net",
+        "quantserve.com",
+        "scorecardresearch.com",
+        "moatads.com",
+        "clickadu.com",
+        "hilltopads.net",
+        "adspyglass.com",
+        "tsyndicate.com",
+        "realsrv.com",
+        "magsrv.com",
+        "acscdn.com",
+        "adtng.com",
+        "histats.com",
+        "bidswitch.net"
+    ]
+
+    static let suspiciousPathTokens: [String] = [
+        "/popunder",
+        "/afu.php",
+        "/pop.js",
+        "/jump/next.php"
+    ]
+
+    static let cssHideSelector =
+        "ins.adsbygoogle, [id^=\"google_ads_iframe\"], [id^=\"div-gpt-ad\"], .adsbygoogle, .ad-banner, .ad-container, .ad-wrapper, .ads-container, .sponsored-ad, .taboola-widget, #taboola-below-article-thumbnails, .OUTBRAIN, .outbrain-widget, [data-ad-slot], [data-ad-client], iframe[src*=\"doubleclick.net\"], iframe[src*=\"googlesyndication.com\"], iframe[src*=\"exoclick.com\"], iframe[src*=\"juicyads.com\"], iframe[src*=\"adsterra.com\"], iframe[src*=\"popads.net\"]"
+
+    static var ruleListJSON: String {
+        var rules: [[String: Any]] = blockedDomains.map { domain in
+            let escaped = domain.replacingOccurrences(of: ".", with: "\\.")
+            return [
+                "trigger": ["url-filter": "^https?://([a-z0-9-]+\\.)*\(escaped)/"],
+                "action": ["type": "block"]
+            ]
+        }
+        rules.append([
+            "trigger": ["url-filter": ".*"],
+            "action": [
+                "type": "css-display-none",
+                "selector": cssHideSelector
+            ]
+        ])
+        guard let data = try? JSONSerialization.data(withJSONObject: rules, options: []),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return "[]"
+        }
+        return json
+    }
+
+    static func isBlockedAdHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        return blockedDomains.contains { domain in
+            lower == domain || lower.hasSuffix(".\(domain)")
+        }
+    }
+
+    static func isSuspiciousPopunderURL(_ url: URL) -> Bool {
+        let lowerPath = url.path.lowercased()
+        return suspiciousPathTokens.contains { lowerPath.contains($0) }
+    }
+
+    static func isSameSite(_ hostA: String?, _ hostB: String?) -> Bool {
+        guard let a = hostA?.lowercased(), let b = hostB?.lowercased(), !a.isEmpty, !b.isEmpty else {
+            return false
+        }
+        if a == b { return true }
+        let baseDomain: (String) -> String = { host in
+            let parts = host.split(separator: ".")
+            guard parts.count >= 2 else { return host }
+            return parts.suffix(2).joined(separator: ".")
+        }
+        return baseDomain(a) == baseDomain(b)
+    }
+}
+
 @MainActor
 final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    static let adBlockDefaultsKey: String = "webAdBlockEnabled"
+
     @Published var addressText: String = ""
     @Published var currentPageURL: String?
     @Published var pageTitle: String = ""
@@ -4501,6 +5909,7 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
     @Published var detectedMedia: [SniffedMediaItem] = []
     @Published var shouldOpenMediaSheet: Bool = false
     @Published var userAgent: String?
+    @Published var isAdBlockEnabled: Bool
 
     let webView: WKWebView
 
@@ -4508,9 +5917,14 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
     private var initiatingPageURL: String?
     private var lastCommittedMainURL: String?
     private var seenMediaIDs: Set<String> = []
+    private var compiledAdBlockRuleList: WKContentRuleList?
+    private var isAdBlockRuleListAttached: Bool = false
     private static let maxDetectedItems: Int = 50
 
     override init() {
+        UserDefaults.standard.register(defaults: [Self.adBlockDefaultsKey: true])
+        self.isAdBlockEnabled = UserDefaults.standard.bool(forKey: Self.adBlockDefaultsKey)
+
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
@@ -4539,6 +5953,62 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
         wv.navigationDelegate = self
         wv.uiDelegate = self
         setupObservers()
+        if isAdBlockEnabled {
+            compileAndSyncAdBlockRuleList(reloadAfter: false)
+        }
+    }
+
+    func setAdBlockEnabled(_ enabled: Bool, reloadIfLoaded: Bool = true) {
+        let changed = (isAdBlockEnabled != enabled)
+        isAdBlockEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.adBlockDefaultsKey)
+
+        let shouldReload = reloadIfLoaded && hasLoadedPage && changed
+        if enabled {
+            compileAndSyncAdBlockRuleList(reloadAfter: shouldReload)
+        } else {
+            // Only remove content rule lists so WKUserScript media sniffer remains active.
+            webView.configuration.userContentController.removeAllContentRuleLists()
+            isAdBlockRuleListAttached = false
+            if shouldReload {
+                webView.reload()
+            }
+        }
+    }
+
+    private func compileAndSyncAdBlockRuleList(reloadAfter: Bool) {
+        if let compiledAdBlockRuleList {
+            applyAdBlockState(using: compiledAdBlockRuleList, reloadAfter: reloadAfter)
+            return
+        }
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: WebAdBlockerRules.ruleListIdentifier,
+            encodedContentRuleList: WebAdBlockerRules.ruleListJSON
+        ) { [weak self] ruleList, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let ruleList {
+                    self.compiledAdBlockRuleList = ruleList
+                    self.applyAdBlockState(using: ruleList, reloadAfter: reloadAfter)
+                }
+            }
+        }
+    }
+
+    private func applyAdBlockState(using ruleList: WKContentRuleList, reloadAfter: Bool) {
+        let controller = webView.configuration.userContentController
+        if isAdBlockEnabled {
+            if !isAdBlockRuleListAttached {
+                controller.add(ruleList)
+                isAdBlockRuleListAttached = true
+            }
+        } else {
+            controller.removeAllContentRuleLists()
+            isAdBlockRuleListAttached = false
+        }
+        if reloadAfter && hasLoadedPage {
+            webView.reload()
+        }
     }
 
     deinit {
@@ -4784,6 +6254,13 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
+        if isAdBlockEnabled,
+           navigationAction.targetFrame?.isMainFrame == true,
+           let host = navigationAction.request.url?.host,
+           WebAdBlockerRules.isBlockedAdHost(host) {
+            decisionHandler(.cancel)
+            return
+        }
         if navigationAction.targetFrame?.isMainFrame == true,
            let current = webView.url,
            navigationAction.request.url != current {
@@ -4871,9 +6348,31 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if navigationAction.targetFrame == nil {
-            webView.load(navigationAction.request)
+        guard navigationAction.targetFrame == nil else {
+            return nil
         }
+
+        if isAdBlockEnabled {
+            guard let targetURL = navigationAction.request.url,
+                  let scheme = targetURL.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let targetHost = targetURL.host,
+                  !targetHost.isEmpty,
+                  !WebAdBlockerRules.isBlockedAdHost(targetHost),
+                  !WebAdBlockerRules.isSuspiciousPopunderURL(targetURL)
+            else {
+                return nil
+            }
+
+            let sameSite = WebAdBlockerRules.isSameSite(webView.url?.host, targetHost)
+            let isDirectUserClick = (navigationAction.navigationType == .linkActivated)
+            if sameSite || isDirectUserClick {
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
+
+        webView.load(navigationAction.request)
         return nil
     }
 }
@@ -4891,6 +6390,9 @@ private struct WebViewRepresentable: UIViewRepresentable {
 private struct WebBrowserTabView: View {
     @EnvironmentObject private var webController: WebBrowserController
     @EnvironmentObject private var httpManager: MultiThreadDownloadManager
+    @EnvironmentObject private var hlsManager: HLSDownloadManager
+
+    @AppStorage("webAdBlockEnabled") private var webAdBlockEnabled: Bool = true
 
     @Binding var selectedTab: TeleGrabTab
 
@@ -4962,10 +6464,15 @@ private struct WebBrowserTabView: View {
                 onDownloadDirect: { item in
                     showMediaSheet = false
                     startDirectDownload(for: item)
+                },
+                onDownloadHLS: { item, manualKeyURL in
+                    showMediaSheet = false
+                    startHLSDownload(for: item, manualKeyURL: manualKeyURL)
                 }
             )
             .environmentObject(webController)
             .environmentObject(httpManager)
+            .environmentObject(hlsManager)
         }
         .fullScreenCover(item: $previewingMedia) { item in
             RemoteMediaPlayerSheet(
@@ -4973,6 +6480,10 @@ private struct WebBrowserTabView: View {
                 onDownloadDirect: { directItem in
                     previewingMedia = nil
                     startDirectDownload(for: directItem)
+                },
+                onDownloadHLS: { hlsItem in
+                    previewingMedia = nil
+                    startHLSDownload(for: hlsItem, manualKeyURL: "")
                 }
             )
             .environmentObject(webController)
@@ -5051,11 +6562,40 @@ private struct WebBrowserTabView: View {
                             )
                     )
             )
+
+            adBlockToggleButton
         }
         .padding(.horizontal, TeleGrabTheme.spaceMD)
         .padding(.top, TeleGrabTheme.spaceMD)
         .padding(.bottom, TeleGrabTheme.spaceSM)
         .background(TeleGrabTheme.background)
+    }
+
+    private var adBlockToggleButton: some View {
+        Button {
+            let nextState = !webAdBlockEnabled
+            webAdBlockEnabled = nextState
+            webController.setAdBlockEnabled(nextState, reloadIfLoaded: true)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } label: {
+            Image(systemName: webAdBlockEnabled ? "shield.fill" : "shield.slash")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(webAdBlockEnabled ? TeleGrabTheme.accentBlue : TeleGrabTheme.textSecondary)
+                .frame(width: 36, height: 40)
+                .background(
+                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                        .fill(webAdBlockEnabled ? TeleGrabTheme.accentBlueTint : TeleGrabTheme.surfaceCard)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                .stroke(
+                                    webAdBlockEnabled ? TeleGrabTheme.accentBlue.opacity(0.45) : TeleGrabTheme.borderSubtle,
+                                    lineWidth: 1
+                                )
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(webAdBlockEnabled ? "Disable ad blocker" : "Enable ad blocker")
     }
 
     private func browserNavButton(
@@ -5100,7 +6640,7 @@ private struct WebBrowserTabView: View {
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(TeleGrabTheme.textPrimary)
 
-                    SwiftUI.Text("Browse any page to automatically detect HTML5 videos (.mp4, .mov, .m4v, .webm, .mkv) and HLS streams (.m3u8). Direct files download via the 16-thread HTTP engine.")
+                    SwiftUI.Text("Browse any page to automatically detect HTML5 videos (.mp4, .mov, .m4v, .webm, .mkv) and HLS streams (.m3u8). Direct files use the 16-thread HTTP engine; HLS streams download and auto-remux to MP4.")
                         .font(.system(size: 14, weight: .regular))
                         .foregroundColor(TeleGrabTheme.textSecondary)
                         .multilineTextAlignment(.center)
@@ -5196,6 +6736,19 @@ private struct WebBrowserTabView: View {
             )
         }
     }
+
+    private func startHLSDownload(for item: SniffedMediaItem, manualKeyURL: String) {
+        selectedTab = .downloader
+        Task {
+            let headers = await webController.buildRequestHeaders(for: item)
+            await hlsManager.startDownload(
+                from: item.url,
+                customFileName: "",
+                requestHeaders: headers,
+                manualKeyURLString: manualKeyURL
+            )
+        }
+    }
 }
 
 private struct SniffedMediaSheet: View {
@@ -5204,8 +6757,14 @@ private struct SniffedMediaSheet: View {
 
     let onPreview: (SniffedMediaItem) -> Void
     let onDownloadDirect: (SniffedMediaItem) -> Void
+    let onDownloadHLS: (SniffedMediaItem, String) -> Void
 
-    @State private var hlsNoticeMessage: String?
+    @State private var manualAESKeyURL: String = ""
+    @State private var copiedToastMessage: String?
+
+    private var hasHLSItems: Bool {
+        webController.detectedMedia.contains { $0.kind.isHLS }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -5255,22 +6814,20 @@ private struct SniffedMediaSheet: View {
 
             ScrollView {
                 VStack(spacing: TeleGrabTheme.spaceMD) {
-                    if let hlsNoticeMessage {
-                        HStack(alignment: .top, spacing: TeleGrabTheme.spaceSM) {
-                            Image(systemName: "info.circle.fill")
+                    if let copiedToastMessage {
+                        HStack(alignment: .center, spacing: TeleGrabTheme.spaceSM) {
+                            Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 14, weight: .semibold))
-                                .foregroundColor(TeleGrabTheme.statusAmber)
-                                .padding(.top, 2)
+                                .foregroundColor(TeleGrabTheme.statusGreen)
 
-                            SwiftUI.Text(hlsNoticeMessage)
+                            SwiftUI.Text(copiedToastMessage)
                                 .font(.system(size: 13, weight: .medium))
-                                .foregroundColor(TeleGrabTheme.statusAmber)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .foregroundColor(TeleGrabTheme.statusGreen)
 
                             Spacer(minLength: 4)
 
                             Button {
-                                self.hlsNoticeMessage = nil
+                                self.copiedToastMessage = nil
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 12, weight: .semibold))
@@ -5282,12 +6839,44 @@ private struct SniffedMediaSheet: View {
                         .padding(TeleGrabTheme.spaceMD)
                         .background(
                             RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
-                                .fill(TeleGrabTheme.statusAmberBg)
+                                .fill(TeleGrabTheme.statusGreenBg)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
                                         .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
                                 )
                         )
+                    }
+
+                    if hasHLSItems {
+                        VStack(alignment: .leading, spacing: TeleGrabTheme.spaceXS) {
+                            SwiftUI.Text("OPTIONAL HLS AES-128 KEY OVERRIDE")
+                                .font(.system(size: 11, weight: .medium))
+                                .tracking(0.5)
+                                .foregroundColor(TeleGrabTheme.textSecondary)
+                                .padding(.horizontal, TeleGrabTheme.spaceXS)
+
+                            TextField(
+                                "",
+                                text: $manualAESKeyURL,
+                                prompt: SwiftUI.Text("Custom AES-128 key URL (optional)")
+                                    .foregroundColor(TeleGrabTheme.textTertiary)
+                            )
+                            .font(.system(size: 13, weight: .regular, design: .monospaced))
+                            .foregroundColor(TeleGrabTheme.textPrimary)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .frame(minHeight: 40)
+                            .padding(.horizontal, TeleGrabTheme.spaceMD)
+                            .background(
+                                RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                    .fill(TeleGrabTheme.surfaceInput)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                            .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                                    )
+                            )
+                        }
                     }
 
                     if webController.detectedMedia.isEmpty {
@@ -5360,7 +6949,8 @@ private struct SniffedMediaSheet: View {
                             .font(.system(size: 13, weight: .semibold))
                     }
                     .foregroundColor(TeleGrabTheme.textPrimary)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: item.kind.isHLS ? nil : .infinity)
+                    .padding(.horizontal, item.kind.isHLS ? TeleGrabTheme.spaceMD : 0)
                     .frame(minHeight: 38)
                     .background(
                         RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
@@ -5375,24 +6965,46 @@ private struct SniffedMediaSheet: View {
 
                 if item.kind.isHLS {
                     Button {
-                        copyHLSDetails(for: item)
+                        UIPasteboard.general.string = item.url.absoluteString
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        copiedToastMessage = "Copied raw .m3u8 URL to clipboard."
                     } label: {
-                        HStack(spacing: TeleGrabTheme.spaceXS + 2) {
+                        HStack(spacing: TeleGrabTheme.spaceXS) {
                             Image(systemName: "doc.on.doc")
                                 .font(.system(size: 12, weight: .semibold))
-                            SwiftUI.Text("Copy HLS + Headers")
-                                .font(.system(size: 13, weight: .semibold))
+                            SwiftUI.Text("Copy URL")
+                                .font(.system(size: 12, weight: .medium))
                         }
-                        .foregroundColor(TeleGrabTheme.statusAmber)
-                        .frame(maxWidth: .infinity)
+                        .foregroundColor(TeleGrabTheme.textSecondary)
+                        .padding(.horizontal, TeleGrabTheme.spaceMD)
                         .frame(minHeight: 38)
                         .background(
                             RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
-                                .fill(TeleGrabTheme.statusAmberBg)
+                                .fill(TeleGrabTheme.surfaceElevated)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
                                         .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
                                 )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Copy raw HLS URL")
+
+                    Button {
+                        onDownloadHLS(item, manualAESKeyURL)
+                    } label: {
+                        HStack(spacing: TeleGrabTheme.spaceXS + 2) {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 12, weight: .semibold))
+                            SwiftUI.Text("Download")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 38)
+                        .background(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                .fill(TeleGrabTheme.primaryBlue)
                         )
                     }
                     .buttonStyle(.plain)
@@ -5421,36 +7033,6 @@ private struct SniffedMediaSheet: View {
         .padding(TeleGrabTheme.spaceLG)
         .groupedCardStyle()
     }
-
-    private func copyHLSDetails(for item: SniffedMediaItem) {
-        Task {
-            let headers = await webController.buildRequestHeaders(for: item)
-            var lines: [String] = [item.url.absoluteString]
-            if let referer = headers["Referer"] {
-                lines.append("Referer: \(referer)")
-            }
-            if let userAgent = headers["User-Agent"] {
-                lines.append("User-Agent: \(userAgent)")
-            }
-            if let cookie = headers["Cookie"] {
-                lines.append("Cookie: \(cookie)")
-            }
-            var commandParts = ["yt-dlp"]
-            if let referer = headers["Referer"] {
-                commandParts.append("--add-header \"Referer:\(referer)\"")
-            }
-            if let userAgent = headers["User-Agent"] {
-                commandParts.append("--add-header \"User-Agent:\(userAgent)\"")
-            }
-            commandParts.append("\"\(item.url.absoluteString)\"")
-            lines.append("")
-            lines.append(commandParts.joined(separator: " "))
-
-            UIPasteboard.general.string = lines.joined(separator: "\n")
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            hlsNoticeMessage = "M3U8 is an HLS playlist (not a single HTTP Range file). The full playlist URL, request headers, and a yt-dlp command were copied to your clipboard."
-        }
-    }
 }
 
 private struct RemoteMediaPlayerSheet: View {
@@ -5459,6 +7041,7 @@ private struct RemoteMediaPlayerSheet: View {
 
     let item: SniffedMediaItem
     let onDownloadDirect: (SniffedMediaItem) -> Void
+    let onDownloadHLS: (SniffedMediaItem) -> Void
 
     @State private var player: AVPlayer?
     @State private var isLoadingAsset: Bool = true
@@ -5483,32 +7066,37 @@ private struct RemoteMediaPlayerSheet: View {
 
                 Spacer()
 
-                if item.kind.isHLS {
-                    Button {
-                        Task {
-                            let headers = await webController.buildRequestHeaders(for: item)
-                            var lines = [item.url.absoluteString]
-                            if let referer = headers["Referer"] { lines.append("Referer: \(referer)") }
-                            if let ua = headers["User-Agent"] { lines.append("User-Agent: \(ua)") }
-                            UIPasteboard.general.string = lines.joined(separator: "\n")
+                HStack(spacing: TeleGrabTheme.spaceMD) {
+                    if item.kind.isHLS {
+                        Button {
+                            UIPasteboard.general.string = item.url.absoluteString
                             copiedNotice = true
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } label: {
+                            Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundColor(copiedNotice ? TeleGrabTheme.statusGreen : TeleGrabTheme.textSecondary)
                         }
-                    } label: {
-                        Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundColor(copiedNotice ? TeleGrabTheme.statusGreen : TeleGrabTheme.statusAmber)
+                        .accessibilityLabel("Copy raw HLS URL")
+
+                        Button {
+                            onDownloadHLS(item)
+                        } label: {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundColor(TeleGrabTheme.iosAccentBlue)
+                        }
+                        .accessibilityLabel("Download HLS stream")
+                    } else {
+                        Button {
+                            onDownloadDirect(item)
+                        } label: {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundColor(TeleGrabTheme.iosAccentBlue)
+                        }
+                        .accessibilityLabel("Download file")
                     }
-                    .accessibilityLabel("Copy HLS URL and headers")
-                } else {
-                    Button {
-                        onDownloadDirect(item)
-                    } label: {
-                        Image(systemName: "arrow.down.to.line")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundColor(TeleGrabTheme.iosAccentBlue)
-                    }
-                    .accessibilityLabel("Download file")
                 }
             }
             .padding(.horizontal, TeleGrabTheme.spaceLG)
@@ -5576,6 +7164,7 @@ struct ContentView_Previews: PreviewProvider {
         ContentView()
             .environmentObject(TeleGrabManager())
             .environmentObject(MultiThreadDownloadManager())
+            .environmentObject(HLSDownloadManager())
             .environmentObject(WebBrowserController())
             .preferredColorScheme(.dark)
     }
