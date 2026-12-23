@@ -22,6 +22,7 @@ import SwiftUI
 import TDLibKit
 import UIKit
 import UniformTypeIdentifiers
+import WebKit
 
 // MARK: - App Entry Point
 
@@ -29,6 +30,7 @@ import UniformTypeIdentifiers
 struct TeleGrabApp: App {
     @StateObject private var manager = TeleGrabManager()
     @StateObject private var httpManager = MultiThreadDownloadManager()
+    @StateObject private var webController = WebBrowserController()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -36,6 +38,7 @@ struct TeleGrabApp: App {
             ContentView()
                 .environmentObject(manager)
                 .environmentObject(httpManager)
+                .environmentObject(webController)
                 .preferredColorScheme(.dark)
                 .tint(TeleGrabTheme.accentBlue)
                 .onChange(of: scenePhase) { newPhase in
@@ -1328,6 +1331,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
     private var tasksByTaskID: [Int: URLSessionDownloadTask] = [:]
     private var effectiveURLByID: [UUID: URL] = [:]
     private var hasCustomFileNameByID: [UUID: Bool] = [:]
+    private var requestHeadersByID: [UUID: [String: String]] = [:]
     private var expectedBytesByID: [UUID: Int64] = [:]
     private var validatorETagByID: [UUID: String] = [:]
     private var segmentCountByID: [UUID: Int] = [:]
@@ -1391,14 +1395,23 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
 
     // MARK: - Public Download API
 
-    func startDownload(from url: URL, customFileName: String) async {
+    func startDownload(
+        from url: URL,
+        customFileName: String,
+        requestHeaders: [String: String] = [:]
+    ) async {
         downloadErrorMessage = nil
         isPreparingLink = true
         defer { isPreparingLink = false }
 
+        let reservedHeaders: Set<String> = ["range", "if-range", "accept-encoding", "content-length", "host"]
+        let sanitizedHeaders = requestHeaders.filter { key, value in
+            !reservedHeaders.contains(key.lowercased()) && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
         let probe: HeadProbeResult
         do {
-            probe = try await inspectHeaders(for: url)
+            probe = try await inspectHeaders(for: url, headers: sanitizedHeaders)
         } catch {
             downloadErrorMessage = "Failed to inspect URL: \(error.localizedDescription)"
             return
@@ -1433,6 +1446,9 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
         cancelledIDs.remove(downloadID)
         effectiveURLByID[downloadID] = probe.effectiveURL
         hasCustomFileNameByID[downloadID] = hasCustomName
+        if !sanitizedHeaders.isEmpty {
+            requestHeadersByID[downloadID] = sanitizedHeaders
+        }
         if probe.contentLength > 0 {
             expectedBytesByID[downloadID] = probe.contentLength
         }
@@ -1499,9 +1515,12 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
 
     // MARK: - HEAD Inspection & Filename Resolution
 
-    private func inspectHeaders(for url: URL) async throws -> HeadProbeResult {
+    private func inspectHeaders(for url: URL, headers: [String: String] = [:]) async throws -> HeadProbeResult {
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 25
@@ -1727,6 +1746,9 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
             }
 
             var request = URLRequest(url: url)
+            for (field, value) in requestHeadersByID[id] ?? [:] {
+                request.setValue(value, forHTTPHeaderField: field)
+            }
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             request.setValue("bytes=\(range.start)-\(range.end)", forHTTPHeaderField: "Range")
             if let eTag = validatorETagByID[id] {
@@ -1752,6 +1774,9 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
         }
 
         var request = URLRequest(url: url)
+        for (field, value) in requestHeadersByID[id] ?? [:] {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 60 * 60
@@ -2331,6 +2356,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
     private func clearTrackingMaps(for id: UUID) {
         effectiveURLByID.removeValue(forKey: id)
         hasCustomFileNameByID.removeValue(forKey: id)
+        requestHeadersByID.removeValue(forKey: id)
         expectedBytesByID.removeValue(forKey: id)
         validatorETagByID.removeValue(forKey: id)
         segmentCountByID.removeValue(forKey: id)
@@ -2523,18 +2549,21 @@ extension Color {
     }
 }
 
-// MARK: - Root Container & Custom 2-Tab Navigation
+// MARK: - Root Container & Custom 3-Tab Navigation
 
 enum TeleGrabTab: Hashable {
     case downloader
+    case web
     case settings
 }
 
 struct ContentView: View {
     @EnvironmentObject private var manager: TeleGrabManager
     @EnvironmentObject private var httpManager: MultiThreadDownloadManager
+    @EnvironmentObject private var webController: WebBrowserController
 
     @State private var selectedTab: TeleGrabTab = .downloader
+    @State private var hasVisitedWebTab: Bool = false
     @State private var playingItem: CompletedDownload?
     @State private var sharingItem: CompletedDownload?
 
@@ -2543,15 +2572,21 @@ struct ContentView: View {
             TeleGrabTheme.background
                 .ignoresSafeArea()
 
-            Group {
-                switch selectedTab {
-                case .downloader:
+            ZStack {
+                if hasVisitedWebTab {
+                    WebBrowserTabView(selectedTab: $selectedTab)
+                        .opacity(selectedTab == .web ? 1 : 0)
+                        .allowsHitTesting(selectedTab == .web)
+                        .accessibilityHidden(selectedTab != .web)
+                }
+
+                if selectedTab == .downloader {
                     DownloaderTabView(
                         selectedTab: $selectedTab,
                         playingItem: $playingItem,
                         sharingItem: $sharingItem
                     )
-                case .settings:
+                } else if selectedTab == .settings {
                     SettingsTabView()
                 }
             }
@@ -2560,6 +2595,11 @@ struct ContentView: View {
         .onAppear {
             httpManager.onDownloadCompleted = {
                 manager.refreshCompletedFiles()
+            }
+        }
+        .onChange(of: selectedTab) { newTab in
+            if newTab == .web {
+                hasVisitedWebTab = true
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -2597,13 +2637,19 @@ private struct TeleGrabTabBar: View {
                     inactiveSymbol: "arrow.down.circle"
                 )
                 tabButton(
+                    tab: .web,
+                    title: "Web",
+                    activeSymbol: "globe",
+                    inactiveSymbol: "globe"
+                )
+                tabButton(
                     tab: .settings,
                     title: "Settings",
                     activeSymbol: "gearshape.fill",
                     inactiveSymbol: "gearshape"
                 )
             }
-            .padding(.horizontal, TeleGrabTheme.spaceXL)
+            .padding(.horizontal, TeleGrabTheme.spaceMD)
             .padding(.top, TeleGrabTheme.spaceSM)
             .padding(.bottom, TeleGrabTheme.spaceSM)
             .background(TeleGrabTheme.tabBar.ignoresSafeArea(edges: .bottom))
@@ -4054,6 +4100,1475 @@ private struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
+// MARK: - Web Browser & Video Sniffer
+
+enum SniffedMediaKind: String, Equatable {
+    case mp4 = "MP4"
+    case mov = "MOV"
+    case m4v = "M4V"
+    case webm = "WEBM"
+    case mkv = "MKV"
+    case m3u8 = "M3U8"
+    case audio = "AUDIO"
+    case video = "VIDEO"
+
+    var isHLS: Bool {
+        self == .m3u8
+    }
+
+    var isAVPlayerSupported: Bool {
+        switch self {
+        case .webm, .mkv:
+            return false
+        default:
+            return true
+        }
+    }
+
+    var badgeForeground: Color {
+        isHLS ? TeleGrabTheme.statusAmber : TeleGrabTheme.statusGreen
+    }
+
+    var badgeBackground: Color {
+        isHLS ? TeleGrabTheme.statusAmberBg : TeleGrabTheme.statusGreenBg
+    }
+
+    static let ignoredExtensions: Set<String> = [
+        "ts", "m4s", "vtt", "srt", "ass", "sub",
+        "jpg", "jpeg", "png", "webp", "gif", "svg", "ico", "avif",
+        "js", "mjs", "css", "woff", "woff2", "ttf", "otf",
+        "json", "xml", "map", "wasm"
+    ]
+
+    static func detect(url: URL, mimeType: String, sourceHint: String) -> SniffedMediaKind? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return nil
+        }
+
+        let ext = url.pathExtension.lowercased()
+        if !ext.isEmpty && ignoredExtensions.contains(ext) {
+            return nil
+        }
+
+        switch ext {
+        case "m3u8": return .m3u8
+        case "mp4": return .mp4
+        case "mov": return .mov
+        case "m4v": return .m4v
+        case "webm": return .webm
+        case "mkv": return .mkv
+        case "avi", "3gp", "flv", "wmv": return .video
+        case "mp3", "m4a", "aac", "ogg", "wav", "flac": return .audio
+        default: break
+        }
+
+        let lowerURL = url.absoluteString.lowercased()
+        if lowerURL.contains(".m3u8") { return .m3u8 }
+        if lowerURL.contains(".mp4") { return .mp4 }
+        if lowerURL.contains(".mov") { return .mov }
+        if lowerURL.contains(".m4v") { return .m4v }
+        if lowerURL.contains(".webm") { return .webm }
+        if lowerURL.contains(".mkv") { return .mkv }
+
+        let baseMime = mimeType
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .components(separatedBy: ";")
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if baseMime.contains("mpegurl") || baseMime == "application/x-mpegurl" || baseMime == "application/vnd.apple.mpegurl" {
+            return .m3u8
+        }
+        switch baseMime {
+        case "video/mp4": return .mp4
+        case "video/quicktime": return .mov
+        case "video/x-m4v": return .m4v
+        case "video/webm": return .webm
+        case "video/x-matroska": return .mkv
+        default: break
+        }
+        if baseMime.hasPrefix("video/") { return .video }
+        if baseMime.hasPrefix("audio/") { return .audio }
+
+        let lowerSource = sourceHint.lowercased()
+        if (lowerSource == "video" || lowerSource == "source") && ext != "html" && ext != "htm" {
+            return .video
+        }
+
+        return nil
+    }
+}
+
+struct SniffedMediaItem: Identifiable, Equatable {
+    let id: String
+    let url: URL
+    let kind: SniffedMediaKind
+    let fileName: String
+    let mimeType: String
+    let detectionSource: String
+    let referer: String?
+    let userAgent: String?
+    let detectedAt: Foundation.Date
+
+    var sourceLabel: String {
+        switch detectionSource.lowercased() {
+        case "video", "source", "media-event":
+            return "HTML5 Video"
+        case "fetch":
+            return "Fetch"
+        case "xhr":
+            return "XHR"
+        case "performance":
+            return "Resource"
+        case "navigation":
+            return "Navigation"
+        default:
+            return "Detected"
+        }
+    }
+}
+
+@MainActor
+private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+private enum WebSnifferScripts {
+    static let handlerName = "telegrabMediaSniffer"
+
+    static let snifferSource: String = #"""
+(function() {
+  if (window.__telegrabSnifferInstalled) return;
+  window.__telegrabSnifferInstalled = true;
+
+  var seen = new Set();
+  var ignoredExtRe = /\.(ts|m4s|vtt|srt|ass|sub|jpg|jpeg|png|webp|gif|svg|ico|avif|js|mjs|css|woff|woff2|ttf|otf|json|xml|map|wasm)(\?|#|$)/i;
+  var mediaExtRe = /\.(m3u8|mp4|mov|m4v|webm|mkv)(\?|#|$)/i;
+  var mediaMimeRe = /(mpegurl|video\/(mp4|quicktime|webm|x-matroska|x-m4v)|^video\/)/i;
+
+  function resolveURL(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    var trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^(blob:|data:|javascript:|about:|mailto:|tel:)/i.test(trimmed)) return null;
+    try {
+      var parsed = new URL(trimmed, window.location.href);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      if (ignoredExtRe.test(parsed.pathname)) return null;
+      return parsed.href;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function isMediaURL(u) {
+    if (!u) return false;
+    return mediaExtRe.test(u) || /\.m3u8\b/i.test(u);
+  }
+
+  function isMediaMime(ct) {
+    if (!ct || typeof ct !== 'string') return false;
+    return mediaMimeRe.test(ct.toLowerCase());
+  }
+
+  function report(rawUrl, mimeType, source, forceAllow) {
+    try {
+      var resolved = resolveURL(rawUrl);
+      if (!resolved) return;
+      var ct = (typeof mimeType === 'string') ? mimeType : '';
+      if (!forceAllow && !isMediaURL(resolved) && !isMediaMime(ct)) return;
+      if (seen.has(resolved)) return;
+      seen.add(resolved);
+
+      var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.telegrabMediaSniffer;
+      if (!handler || typeof handler.postMessage !== 'function') return;
+
+      handler.postMessage({
+        url: resolved,
+        mimeType: ct,
+        source: source || 'unknown',
+        pageTitle: (document && document.title) ? String(document.title) : '',
+        pageURL: window.location ? String(window.location.href) : ''
+      });
+    } catch (_) {}
+  }
+
+  function inspectMediaElement(el, source) {
+    try {
+      if (!el || !el.tagName) return;
+      var tag = el.tagName.toLowerCase();
+      if (tag !== 'video' && tag !== 'source') return;
+      var typeAttr = (typeof el.getAttribute === 'function') ? (el.getAttribute('type') || '') : '';
+      if (el.currentSrc) report(el.currentSrc, typeAttr, source || tag, true);
+      if (el.src) report(el.src, typeAttr, source || tag, true);
+      if (typeof el.getAttribute === 'function') {
+        var attrSrc = el.getAttribute('src');
+        if (attrSrc) report(attrSrc, typeAttr, source || tag, true);
+        var dataSrc = el.getAttribute('data-src');
+        if (dataSrc) report(dataSrc, typeAttr, source || tag, false);
+      }
+      if (el.dataset && el.dataset.src) {
+        report(el.dataset.src, typeAttr, source || tag, false);
+      }
+    } catch (_) {}
+  }
+
+  function scanDOM() {
+    try {
+      if (!document || !document.querySelectorAll) return;
+      var nodes = document.querySelectorAll('video, source');
+      for (var i = 0; i < nodes.length; i++) {
+        inspectMediaElement(nodes[i], nodes[i].tagName.toLowerCase());
+      }
+    } catch (_) {}
+  }
+
+  function scanPerformanceEntries() {
+    try {
+      if (!window.performance || typeof performance.getEntriesByType !== 'function') return;
+      var entries = performance.getEntriesByType('resource');
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i] && entries[i].name) {
+          report(entries[i].name, '', 'performance', false);
+        }
+      }
+    } catch (_) {}
+  }
+
+  window.__telegrabRescanMedia = function() {
+    scanDOM();
+    scanPerformanceEntries();
+  };
+
+  // 1. Hook HTML5 media events in capture phase
+  ['loadstart', 'loadedmetadata', 'play', 'canplay'].forEach(function(evtName) {
+    try {
+      document.addEventListener(evtName, function(evt) {
+        if (evt && evt.target) inspectMediaElement(evt.target, 'media-event');
+      }, true);
+    } catch (_) {}
+  });
+
+  // 2. Hook Element.prototype.setAttribute for dynamic video/source src assignments
+  try {
+    var origSetAttribute = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function(name, value) {
+      var res = origSetAttribute.apply(this, arguments);
+      try {
+        if (this && this.tagName && typeof name === 'string' && name.toLowerCase() === 'src') {
+          var tag = this.tagName.toLowerCase();
+          if (tag === 'video' || tag === 'source') {
+            report(String(value || ''), this.getAttribute('type') || '', tag, true);
+          }
+        }
+      } catch (_) {}
+      return res;
+    };
+  } catch (_) {}
+
+  // 3. Hook window.fetch
+  try {
+    if (typeof window.fetch === 'function') {
+      var origFetch = window.fetch;
+      window.fetch = function(input, init) {
+        var reqUrl = '';
+        try {
+          reqUrl = (typeof input === 'string') ? input : ((input && input.url) ? input.url : '');
+          if (reqUrl) report(reqUrl, '', 'fetch', false);
+        } catch (_) {}
+        var promise = origFetch.apply(this, arguments);
+        try {
+          if (promise && typeof promise.then === 'function') {
+            promise.then(function(response) {
+              try {
+                if (!response) return;
+                var ct = (response.headers && typeof response.headers.get === 'function') ? (response.headers.get('content-type') || '') : '';
+                report(response.url || reqUrl, ct, 'fetch', false);
+              } catch (_) {}
+            }).catch(function() {});
+          }
+        } catch (_) {}
+        return promise;
+      };
+    }
+  } catch (_) {}
+
+  // 4. Hook XMLHttpRequest
+  try {
+    if (window.XMLHttpRequest && XMLHttpRequest.prototype) {
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function(method, url) {
+        try {
+          this.__tgUrl = (url !== undefined && url !== null) ? String(url) : '';
+          if (this.__tgUrl) report(this.__tgUrl, '', 'xhr', false);
+        } catch (_) {}
+        return origOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function() {
+        try {
+          var xhr = this;
+          xhr.addEventListener('readystatechange', function() {
+            try {
+              if (xhr.readyState >= 2) {
+                var ct = '';
+                try { ct = xhr.getResponseHeader('content-type') || ''; } catch (_) {}
+                report(xhr.responseURL || xhr.__tgUrl || '', ct, 'xhr', false);
+              }
+            } catch (_) {}
+          });
+        } catch (_) {}
+        return origSend.apply(this, arguments);
+      };
+    }
+  } catch (_) {}
+
+  // 5. Observe Resource Timing entries
+  try {
+    if (typeof PerformanceObserver === 'function') {
+      var perfObserver = new PerformanceObserver(function(list) {
+        try {
+          var entries = list.getEntries();
+          for (var i = 0; i < entries.length; i++) {
+            if (entries[i] && entries[i].name) {
+              report(entries[i].name, '', 'performance', false);
+            }
+          }
+        } catch (_) {}
+      });
+      perfObserver.observe({ type: 'resource', buffered: true });
+    }
+  } catch (_) {}
+
+  // 6. Throttled MutationObserver for dynamically injected video/source nodes
+  try {
+    var scanTimer = null;
+    var scheduleScan = function() {
+      if (scanTimer) return;
+      scanTimer = setTimeout(function() {
+        scanTimer = null;
+        scanDOM();
+      }, 250);
+    };
+
+    var startObserver = function() {
+      var root = document.documentElement || document.body;
+      if (!root || typeof MutationObserver !== 'function') return;
+      var mo = new MutationObserver(scheduleScan);
+      mo.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['src', 'data-src']
+      });
+      scanDOM();
+      scanPerformanceEntries();
+    };
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+    } else {
+      startObserver();
+    }
+    window.addEventListener('load', function() {
+      scanDOM();
+      scanPerformanceEntries();
+    });
+  } catch (_) {}
+})();
+"""#
+}
+
+@MainActor
+final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    @Published var addressText: String = ""
+    @Published var currentPageURL: String?
+    @Published var pageTitle: String = ""
+    @Published var isLoading: Bool = false
+    @Published var estimatedProgress: Double = 0
+    @Published var canGoBack: Bool = false
+    @Published var canGoForward: Bool = false
+    @Published var hasLoadedPage: Bool = false
+    @Published var detectedMedia: [SniffedMediaItem] = []
+    @Published var shouldOpenMediaSheet: Bool = false
+    @Published var userAgent: String?
+
+    let webView: WKWebView
+
+    private var kvoObservations: [NSKeyValueObservation] = []
+    private var initiatingPageURL: String?
+    private var lastCommittedMainURL: String?
+    private var seenMediaIDs: Set<String> = []
+    private static let maxDetectedItems: Int = 50
+
+    override init() {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = .all
+
+        let userContentController = WKUserContentController()
+        let snifferScript = WKUserScript(
+            source: WebSnifferScripts.snifferSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        userContentController.addUserScript(snifferScript)
+        config.userContentController = userContentController
+
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.allowsBackForwardNavigationGestures = true
+        wv.isOpaque = false
+        wv.backgroundColor = .black
+        wv.scrollView.backgroundColor = .black
+        self.webView = wv
+
+        super.init()
+
+        let proxy = WeakScriptMessageProxy(target: self)
+        userContentController.add(proxy, name: WebSnifferScripts.handlerName)
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        setupObservers()
+    }
+
+    deinit {
+        kvoObservations.forEach { $0.invalidate() }
+    }
+
+    private func setupObservers() {
+        kvoObservations = [
+            webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.estimatedProgress = self.webView.estimatedProgress
+                }
+            },
+            webView.observe(\.isLoading, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isLoading = self.webView.isLoading
+                }
+            },
+            webView.observe(\.canGoBack, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.canGoBack = self.webView.canGoBack
+                }
+            },
+            webView.observe(\.canGoForward, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.canGoForward = self.webView.canGoForward
+                }
+            },
+            webView.observe(\.url, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let urlString = self.webView.url?.absoluteString, urlString != "about:blank" {
+                        self.currentPageURL = urlString
+                        self.addressText = urlString
+                    }
+                }
+            },
+            webView.observe(\.title, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pageTitle = self.webView.title ?? ""
+                }
+            }
+        ]
+    }
+
+    // MARK: - Navigation Actions
+
+    func loadAddress(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let resolvedURL: URL?
+        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+            resolvedURL = URL(string: trimmed)
+                ?? trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+        } else if !trimmed.contains(" ") && trimmed.contains(".") {
+            let candidate = "https://\(trimmed)"
+            resolvedURL = URL(string: candidate)
+                ?? candidate.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+        } else {
+            let query = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+            resolvedURL = URL(string: "https://www.google.com/search?q=\(query)")
+        }
+
+        guard let url = resolvedURL,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https"
+        else {
+            return
+        }
+
+        hasLoadedPage = true
+        addressText = url.absoluteString
+        webView.load(URLRequest(url: url))
+    }
+
+    func goBack() {
+        if webView.canGoBack {
+            webView.goBack()
+        }
+    }
+
+    func goForward() {
+        if webView.canGoForward {
+            webView.goForward()
+        }
+    }
+
+    func reloadOrStop() {
+        if isLoading {
+            webView.stopLoading()
+        } else {
+            webView.reload()
+        }
+    }
+
+    func rescanPageMedia() {
+        webView.evaluateJavaScript("if (typeof window.__telegrabRescanMedia === 'function') { window.__telegrabRescanMedia(); }", completionHandler: nil)
+    }
+
+    func clearDetectedMedia() {
+        detectedMedia.removeAll()
+        seenMediaIDs.removeAll()
+    }
+
+    private func fetchUserAgentIfNeeded() async -> String? {
+        if let userAgent, !userAgent.isEmpty {
+            return userAgent
+        }
+        let fetched: String? = await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript("navigator.userAgent") { result, _ in
+                continuation.resume(returning: result as? String)
+            }
+        }
+        if let fetched, !fetched.isEmpty {
+            self.userAgent = fetched
+        }
+        return fetched ?? webView.customUserAgent
+    }
+
+    func buildRequestHeaders(for item: SniffedMediaItem) async -> [String: String] {
+        var headers: [String: String] = [:]
+
+        if let referer = item.referer ?? currentPageURL ?? initiatingPageURL,
+           let refererURL = URL(string: referer),
+           let scheme = refererURL.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            headers["Referer"] = referer
+        }
+
+        if let ua = item.userAgent, !ua.isEmpty {
+            headers["User-Agent"] = ua
+        } else if let ua = await fetchUserAgentIfNeeded(), !ua.isEmpty {
+            headers["User-Agent"] = ua
+        }
+
+        let allCookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+                continuation.resume(returning: cookies)
+            }
+        }
+
+        if let targetHost = item.url.host?.lowercased(), !allCookies.isEmpty {
+            let matching = allCookies.filter { cookie in
+                let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                guard !domain.isEmpty else { return false }
+                return targetHost == domain || targetHost.hasSuffix(".\(domain)")
+            }
+            if !matching.isEmpty {
+                headers["Cookie"] = matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            }
+        }
+
+        return headers
+    }
+
+    // MARK: - Media Recording
+
+    private func recordMedia(
+        url: URL,
+        mimeType: String,
+        source: String,
+        pageURL: String?,
+        suggestedName: String? = nil
+    ) {
+        guard let kind = SniffedMediaKind.detect(url: url, mimeType: mimeType, sourceHint: source) else {
+            return
+        }
+
+        let normalizedID = url.absoluteString
+        guard !seenMediaIDs.contains(normalizedID) else { return }
+        seenMediaIDs.insert(normalizedID)
+
+        let rawName = suggestedName ?? url.lastPathComponent
+        let decodedName = rawName.removingPercentEncoding ?? rawName
+        let sanitized = TeleGrabFormatters.sanitizeFileName(decodedName)
+        let displayName: String
+        if !sanitized.isEmpty && sanitized != "/" {
+            let hasExt = !(sanitized as NSString).pathExtension.isEmpty
+            if hasExt || kind == .video || kind == .audio {
+                displayName = sanitized
+            } else {
+                displayName = "\(sanitized).\(kind.rawValue.lowercased())"
+            }
+        } else {
+            displayName = "media_\(detectedMedia.count + 1).\(kind.rawValue.lowercased())"
+        }
+
+        let item = SniffedMediaItem(
+            id: normalizedID,
+            url: url,
+            kind: kind,
+            fileName: displayName,
+            mimeType: mimeType,
+            detectionSource: source,
+            referer: pageURL ?? currentPageURL ?? initiatingPageURL,
+            userAgent: userAgent,
+            detectedAt: Foundation.Date()
+        )
+
+        detectedMedia.insert(item, at: 0)
+        if detectedMedia.count > Self.maxDetectedItems {
+            let removed = detectedMedia.removeLast()
+            seenMediaIDs.remove(removed.id)
+        }
+    }
+
+    private func isDifferentPage(oldURLString: String?, newURL: URL?) -> Bool {
+        guard let oldURLString, let oldURL = URL(string: oldURLString), let newURL else {
+            return false
+        }
+        return oldURL.host?.lowercased() != newURL.host?.lowercased()
+            || oldURL.path != newURL.path
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == WebSnifferScripts.handlerName,
+              let body = message.body as? [String: Any],
+              let urlString = body["url"] as? String,
+              let url = URL(string: urlString)
+        else {
+            return
+        }
+
+        let mimeType = (body["mimeType"] as? String) ?? ""
+        let source = (body["source"] as? String) ?? "unknown"
+        let pageURL = (body["pageURL"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+
+        recordMedia(url: url, mimeType: mimeType, source: source, pageURL: pageURL)
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.targetFrame?.isMainFrame == true,
+           let current = webView.url,
+           navigationAction.request.url != current {
+            initiatingPageURL = current.absoluteString
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        isLoading = true
+        if isDifferentPage(oldURLString: lastCommittedMainURL, newURL: webView.url) {
+            clearDetectedMedia()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let url = webView.url, url.absoluteString != "about:blank" {
+            lastCommittedMainURL = url.absoluteString
+            currentPageURL = url.absoluteString
+            addressText = url.absoluteString
+        }
+        if userAgent == nil {
+            Task { @MainActor [weak self] in
+                _ = await self?.fetchUserAgentIfNeeded()
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isLoading = false
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
+        pageTitle = webView.title ?? ""
+        if let url = webView.url, url.absoluteString != "about:blank" {
+            currentPageURL = url.absoluteString
+            addressText = url.absoluteString
+        }
+        rescanPageMedia()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Swift.Error) {
+        isLoading = false
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Swift.Error) {
+        isLoading = false
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        let http = navigationResponse.response as? HTTPURLResponse
+        let disposition = (http?.value(forHTTPHeaderField: "Content-Disposition") ?? "").lowercased()
+        let isAttachment = disposition.contains("attachment")
+        let mimeType = navigationResponse.response.mimeType ?? ""
+        let lowerMime = mimeType.lowercased()
+        let isMediaMime = lowerMime.hasPrefix("video/") || lowerMime.contains("mpegurl")
+
+        if let url = navigationResponse.response.url,
+           (!navigationResponse.canShowMIMEType || isAttachment || (navigationResponse.isForMainFrame && isMediaMime)) {
+            recordMedia(
+                url: url,
+                mimeType: mimeType,
+                source: "navigation",
+                pageURL: initiatingPageURL ?? currentPageURL,
+                suggestedName: navigationResponse.response.suggestedFilename
+            )
+            if !navigationResponse.canShowMIMEType || isAttachment {
+                shouldOpenMediaSheet = true
+                decisionHandler(.cancel)
+                return
+            }
+        }
+
+        decisionHandler(.allow)
+    }
+
+    // MARK: - WKUIDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if navigationAction.targetFrame == nil {
+            webView.load(navigationAction.request)
+        }
+        return nil
+    }
+}
+
+private struct WebViewRepresentable: UIViewRepresentable {
+    let webView: WKWebView
+
+    func makeUIView(context: Context) -> WKWebView {
+        webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+private struct WebBrowserTabView: View {
+    @EnvironmentObject private var webController: WebBrowserController
+    @EnvironmentObject private var httpManager: MultiThreadDownloadManager
+
+    @Binding var selectedTab: TeleGrabTab
+
+    @State private var showMediaSheet: Bool = false
+    @State private var previewingMedia: SniffedMediaItem?
+    @FocusState private var isAddressFocused: Bool
+
+    private var isSecureURL: Bool {
+        webController.addressText.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .hasPrefix("https://")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            browserTopBar
+
+            if webController.isLoading {
+                GeometryReader { geometry in
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(TeleGrabTheme.borderSubtle)
+                        Rectangle()
+                            .fill(TeleGrabTheme.accentBlue)
+                            .frame(width: geometry.size.width * min(1, max(0.05, webController.estimatedProgress)))
+                            .animation(.easeOut(duration: 0.15), value: webController.estimatedProgress)
+                    }
+                }
+                .frame(height: 2.5)
+            } else {
+                Rectangle()
+                    .fill(TeleGrabTheme.borderSubtle)
+                    .frame(height: 1)
+            }
+
+            ZStack(alignment: .bottomTrailing) {
+                if webController.hasLoadedPage {
+                    WebViewRepresentable(webView: webController.webView)
+                        .ignoresSafeArea(edges: [])
+                } else {
+                    browserStartView
+                }
+
+                if !webController.detectedMedia.isEmpty {
+                    mediaBadgeButton
+                        .padding(.trailing, TeleGrabTheme.spaceLG)
+                        .padding(.bottom, TeleGrabTheme.spaceLG)
+                        .transition(.scale.combined(with: .opacity))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(.easeOut(duration: 0.2), value: webController.detectedMedia.count)
+        }
+        .background(TeleGrabTheme.background)
+        .onChange(of: webController.shouldOpenMediaSheet) { shouldOpen in
+            if shouldOpen {
+                showMediaSheet = true
+                webController.shouldOpenMediaSheet = false
+            }
+        }
+        .sheet(isPresented: $showMediaSheet) {
+            SniffedMediaSheet(
+                onPreview: { item in
+                    showMediaSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        previewingMedia = item
+                    }
+                },
+                onDownloadDirect: { item in
+                    showMediaSheet = false
+                    startDirectDownload(for: item)
+                }
+            )
+            .environmentObject(webController)
+            .environmentObject(httpManager)
+        }
+        .fullScreenCover(item: $previewingMedia) { item in
+            RemoteMediaPlayerSheet(
+                item: item,
+                onDownloadDirect: { directItem in
+                    previewingMedia = nil
+                    startDirectDownload(for: directItem)
+                }
+            )
+            .environmentObject(webController)
+        }
+    }
+
+    private var browserTopBar: some View {
+        HStack(spacing: TeleGrabTheme.spaceSM) {
+            browserNavButton(symbol: "chevron.left", isEnabled: webController.canGoBack, label: "Back") {
+                webController.goBack()
+            }
+
+            browserNavButton(symbol: "chevron.right", isEnabled: webController.canGoForward, label: "Forward") {
+                webController.goForward()
+            }
+
+            HStack(spacing: TeleGrabTheme.spaceSM) {
+                Image(systemName: isSecureURL ? "lock.fill" : "globe")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(isSecureURL ? TeleGrabTheme.statusGreen : TeleGrabTheme.textTertiary)
+
+                TextField(
+                    "",
+                    text: $webController.addressText,
+                    prompt: SwiftUI.Text("Search or enter website URL")
+                        .foregroundColor(TeleGrabTheme.textTertiary)
+                )
+                .font(.system(size: 14, weight: .regular))
+                .foregroundColor(TeleGrabTheme.textPrimary)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.go)
+                .focused($isAddressFocused)
+                .onSubmit {
+                    submitAddress()
+                }
+
+                if isAddressFocused && !webController.addressText.isEmpty {
+                    Button {
+                        webController.addressText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(TeleGrabTheme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear address")
+                }
+
+                Button {
+                    if webController.hasLoadedPage {
+                        webController.reloadOrStop()
+                    } else {
+                        submitAddress()
+                    }
+                } label: {
+                    Image(systemName: webController.isLoading ? "xmark" : "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(TeleGrabTheme.textSecondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(webController.isLoading ? "Stop loading" : "Reload page")
+            }
+            .padding(.horizontal, TeleGrabTheme.spaceMD)
+            .frame(minHeight: 40)
+            .background(
+                RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                    .fill(TeleGrabTheme.surfaceInput)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                            .stroke(
+                                isAddressFocused ? TeleGrabTheme.accentBlue : TeleGrabTheme.borderSubtle,
+                                lineWidth: 1
+                            )
+                    )
+            )
+        }
+        .padding(.horizontal, TeleGrabTheme.spaceMD)
+        .padding(.top, TeleGrabTheme.spaceMD)
+        .padding(.bottom, TeleGrabTheme.spaceSM)
+        .background(TeleGrabTheme.background)
+    }
+
+    private func browserNavButton(
+        symbol: String,
+        isEnabled: Bool,
+        label: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(isEnabled ? TeleGrabTheme.textPrimary : TeleGrabTheme.textTertiary)
+                .frame(width: 34, height: 40)
+                .background(
+                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                        .fill(TeleGrabTheme.surfaceCard)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .accessibilityLabel(label)
+    }
+
+    private var browserStartView: some View {
+        ScrollView {
+            VStack(spacing: TeleGrabTheme.spaceXL) {
+                VStack(spacing: TeleGrabTheme.spaceMD) {
+                    ZStack {
+                        Circle()
+                            .fill(TeleGrabTheme.accentBlueTint)
+                            .frame(width: 64, height: 64)
+                        Image(systemName: "globe")
+                            .font(.system(size: 28, weight: .medium))
+                            .foregroundColor(TeleGrabTheme.accentBlue)
+                    }
+
+                    SwiftUI.Text("Web Media Sniffer")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundColor(TeleGrabTheme.textPrimary)
+
+                    SwiftUI.Text("Browse any page to automatically detect HTML5 videos (.mp4, .mov, .m4v, .webm, .mkv) and HLS streams (.m3u8). Direct files download via the 16-thread HTTP engine.")
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundColor(TeleGrabTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(TeleGrabTheme.spaceXL)
+                .frame(maxWidth: .infinity)
+                .groupedCardStyle()
+
+                VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSM) {
+                    SwiftUI.Text("QUICK LAUNCH")
+                        .font(.system(size: 12, weight: .medium))
+                        .tracking(0.6)
+                        .foregroundColor(TeleGrabTheme.textSecondary)
+                        .padding(.horizontal, TeleGrabTheme.spaceXS)
+
+                    HStack(spacing: TeleGrabTheme.spaceSM) {
+                        quickLinkChip(title: "Google", url: "https://www.google.com")
+                        quickLinkChip(title: "DuckDuckGo", url: "https://duckduckgo.com")
+                        quickLinkChip(title: "Vimeo", url: "https://vimeo.com")
+                    }
+                }
+            }
+            .padding(TeleGrabTheme.spaceLG)
+            .padding(.top, TeleGrabTheme.spaceXL)
+        }
+        .background(TeleGrabTheme.background)
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func quickLinkChip(title: String, url: String) -> some View {
+        Button {
+            isAddressFocused = false
+            webController.loadAddress(url)
+        } label: {
+            SwiftUI.Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(TeleGrabTheme.accentBlue)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 40)
+                .background(
+                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                        .fill(TeleGrabTheme.accentBlueTint)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var mediaBadgeButton: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            showMediaSheet = true
+        } label: {
+            HStack(spacing: TeleGrabTheme.spaceSM) {
+                Image(systemName: "film.stack")
+                    .font(.system(size: 15, weight: .semibold))
+                SwiftUI.Text("Media Found (\(webController.detectedMedia.count))")
+                    .font(.system(size: 14, weight: .semibold))
+                    .monospacedDigit()
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, TeleGrabTheme.spaceLG)
+            .padding(.vertical, TeleGrabTheme.spaceMD)
+            .background(
+                Capsule()
+                    .fill(TeleGrabTheme.primaryBlue)
+                    .overlay(
+                        Capsule()
+                            .stroke(TeleGrabTheme.accentBlue.opacity(0.65), lineWidth: 1)
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func submitAddress() {
+        isAddressFocused = false
+        webController.loadAddress(webController.addressText)
+    }
+
+    private func startDirectDownload(for item: SniffedMediaItem) {
+        selectedTab = .downloader
+        Task {
+            let headers = await webController.buildRequestHeaders(for: item)
+            await httpManager.startDownload(
+                from: item.url,
+                customFileName: "",
+                requestHeaders: headers
+            )
+        }
+    }
+}
+
+private struct SniffedMediaSheet: View {
+    @EnvironmentObject private var webController: WebBrowserController
+    @Environment(\.dismiss) private var dismiss
+
+    let onPreview: (SniffedMediaItem) -> Void
+    let onDownloadDirect: (SniffedMediaItem) -> Void
+
+    @State private var hlsNoticeMessage: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: TeleGrabTheme.spaceSM) {
+                SwiftUI.Text("Detected Media (\(webController.detectedMedia.count))")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(TeleGrabTheme.textPrimary)
+
+                Spacer()
+
+                Button {
+                    webController.rescanPageMedia()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    SwiftUI.Text("Rescan")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(TeleGrabTheme.accentBlue)
+                }
+                .buttonStyle(.plain)
+
+                if !webController.detectedMedia.isEmpty {
+                    Button {
+                        webController.clearDetectedMedia()
+                    } label: {
+                        SwiftUI.Text("Clear")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(TeleGrabTheme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, TeleGrabTheme.spaceXS)
+                }
+
+                Button("Done") {
+                    dismiss()
+                }
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(TeleGrabTheme.iosAccentBlue)
+                .padding(.leading, TeleGrabTheme.spaceSM)
+            }
+            .padding(.horizontal, TeleGrabTheme.spaceLG)
+            .padding(.vertical, TeleGrabTheme.spaceMD)
+            .background(TeleGrabTheme.tabBar)
+
+            Rectangle()
+                .fill(TeleGrabTheme.borderSubtle)
+                .frame(height: 1)
+
+            ScrollView {
+                VStack(spacing: TeleGrabTheme.spaceMD) {
+                    if let hlsNoticeMessage {
+                        HStack(alignment: .top, spacing: TeleGrabTheme.spaceSM) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(TeleGrabTheme.statusAmber)
+                                .padding(.top, 2)
+
+                            SwiftUI.Text(hlsNoticeMessage)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(TeleGrabTheme.statusAmber)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Spacer(minLength: 4)
+
+                            Button {
+                                self.hlsNoticeMessage = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(TeleGrabTheme.textSecondary)
+                                    .padding(4)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(TeleGrabTheme.spaceMD)
+                        .background(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                .fill(TeleGrabTheme.statusAmberBg)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                        .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                                )
+                        )
+                    }
+
+                    if webController.detectedMedia.isEmpty {
+                        EmptyStateCard(text: "No media URLs detected on this page yet. Start playing a video, then tap Rescan.")
+                    } else {
+                        ForEach(webController.detectedMedia) { item in
+                            sniffedMediaCard(item)
+                        }
+                    }
+                }
+                .padding(TeleGrabTheme.spaceLG)
+            }
+        }
+        .background(TeleGrabTheme.background.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+    }
+
+    private func sniffedMediaCard(_ item: SniffedMediaItem) -> some View {
+        VStack(alignment: .leading, spacing: TeleGrabTheme.spaceMD) {
+            HStack(spacing: TeleGrabTheme.spaceXS + 2) {
+                SwiftUI.Text(item.kind.rawValue)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(item.kind.badgeForeground)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(item.kind.badgeBackground)
+                            .overlay(
+                                Capsule()
+                                    .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                            )
+                    )
+
+                SwiftUI.Text(item.sourceLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(TeleGrabTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(TeleGrabTheme.surfaceElevated)
+                    )
+
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: TeleGrabTheme.spaceXS) {
+                SwiftUI.Text(item.fileName)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(TeleGrabTheme.textPrimary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+
+                SwiftUI.Text(item.url.absoluteString)
+                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                    .foregroundColor(TeleGrabTheme.textSecondary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
+
+            HStack(spacing: TeleGrabTheme.spaceSM) {
+                Button {
+                    onPreview(item)
+                } label: {
+                    HStack(spacing: TeleGrabTheme.spaceXS + 2) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                        SwiftUI.Text("Preview")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundColor(TeleGrabTheme.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 38)
+                    .background(
+                        RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                            .fill(TeleGrabTheme.surfaceElevated)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                    .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+
+                if item.kind.isHLS {
+                    Button {
+                        copyHLSDetails(for: item)
+                    } label: {
+                        HStack(spacing: TeleGrabTheme.spaceXS + 2) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 12, weight: .semibold))
+                            SwiftUI.Text("Copy HLS + Headers")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundColor(TeleGrabTheme.statusAmber)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 38)
+                        .background(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                .fill(TeleGrabTheme.statusAmberBg)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                        .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        onDownloadDirect(item)
+                    } label: {
+                        HStack(spacing: TeleGrabTheme.spaceXS + 2) {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 12, weight: .semibold))
+                            SwiftUI.Text("Download")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 38)
+                        .background(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                .fill(TeleGrabTheme.primaryBlue)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(TeleGrabTheme.spaceLG)
+        .groupedCardStyle()
+    }
+
+    private func copyHLSDetails(for item: SniffedMediaItem) {
+        Task {
+            let headers = await webController.buildRequestHeaders(for: item)
+            var lines: [String] = [item.url.absoluteString]
+            if let referer = headers["Referer"] {
+                lines.append("Referer: \(referer)")
+            }
+            if let userAgent = headers["User-Agent"] {
+                lines.append("User-Agent: \(userAgent)")
+            }
+            if let cookie = headers["Cookie"] {
+                lines.append("Cookie: \(cookie)")
+            }
+            var commandParts = ["yt-dlp"]
+            if let referer = headers["Referer"] {
+                commandParts.append("--add-header \"Referer:\(referer)\"")
+            }
+            if let userAgent = headers["User-Agent"] {
+                commandParts.append("--add-header \"User-Agent:\(userAgent)\"")
+            }
+            commandParts.append("\"\(item.url.absoluteString)\"")
+            lines.append("")
+            lines.append(commandParts.joined(separator: " "))
+
+            UIPasteboard.general.string = lines.joined(separator: "\n")
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            hlsNoticeMessage = "M3U8 is an HLS playlist (not a single HTTP Range file). The full playlist URL, request headers, and a yt-dlp command were copied to your clipboard."
+        }
+    }
+}
+
+private struct RemoteMediaPlayerSheet: View {
+    @EnvironmentObject private var webController: WebBrowserController
+    @Environment(\.dismiss) private var dismiss
+
+    let item: SniffedMediaItem
+    let onDownloadDirect: (SniffedMediaItem) -> Void
+
+    @State private var player: AVPlayer?
+    @State private var isLoadingAsset: Bool = true
+    @State private var copiedNotice: Bool = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: TeleGrabTheme.spaceMD) {
+                Button("Done") {
+                    dismiss()
+                }
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(TeleGrabTheme.iosAccentBlue)
+
+                Spacer()
+
+                SwiftUI.Text(item.fileName)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(TeleGrabTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer()
+
+                if item.kind.isHLS {
+                    Button {
+                        Task {
+                            let headers = await webController.buildRequestHeaders(for: item)
+                            var lines = [item.url.absoluteString]
+                            if let referer = headers["Referer"] { lines.append("Referer: \(referer)") }
+                            if let ua = headers["User-Agent"] { lines.append("User-Agent: \(ua)") }
+                            UIPasteboard.general.string = lines.joined(separator: "\n")
+                            copiedNotice = true
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
+                    } label: {
+                        Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundColor(copiedNotice ? TeleGrabTheme.statusGreen : TeleGrabTheme.statusAmber)
+                    }
+                    .accessibilityLabel("Copy HLS URL and headers")
+                } else {
+                    Button {
+                        onDownloadDirect(item)
+                    } label: {
+                        Image(systemName: "arrow.down.to.line")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundColor(TeleGrabTheme.iosAccentBlue)
+                    }
+                    .accessibilityLabel("Download file")
+                }
+            }
+            .padding(.horizontal, TeleGrabTheme.spaceLG)
+            .padding(.vertical, TeleGrabTheme.spaceMD)
+            .background(TeleGrabTheme.tabBar)
+
+            if item.kind.isAVPlayerSupported {
+                ZStack {
+                    VideoPlayer(player: player)
+                        .ignoresSafeArea(edges: .bottom)
+
+                    if isLoadingAsset {
+                        ProgressView()
+                            .tint(TeleGrabTheme.accentBlue)
+                    }
+                }
+            } else {
+                VStack(spacing: TeleGrabTheme.spaceLG) {
+                    Image(systemName: "film")
+                        .font(.system(size: 40))
+                        .foregroundColor(TeleGrabTheme.textSecondary)
+
+                    SwiftUI.Text("\(item.kind.rawValue) preview isn't natively supported by iOS AVPlayer.")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(TeleGrabTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+
+                    PrimaryActionButton(title: "Download File", isLoading: false) {
+                        onDownloadDirect(item)
+                    }
+                    .frame(maxWidth: 240)
+                }
+                .padding(TeleGrabTheme.spaceXL)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(TeleGrabTheme.background.ignoresSafeArea())
+        .task(id: item.id) {
+            guard item.kind.isAVPlayerSupported else {
+                isLoadingAsset = false
+                return
+            }
+            let headers = await webController.buildRequestHeaders(for: item)
+            let options: [String: Any]? = headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+            let asset = AVURLAsset(url: item.url, options: options)
+            let playerItem = AVPlayerItem(asset: asset)
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            let avPlayer = AVPlayer(playerItem: playerItem)
+            self.player = avPlayer
+            self.isLoadingAsset = false
+            avPlayer.play()
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
+    }
+}
+
 // MARK: - Preview
 
 struct ContentView_Previews: PreviewProvider {
@@ -4061,6 +5576,7 @@ struct ContentView_Previews: PreviewProvider {
         ContentView()
             .environmentObject(TeleGrabManager())
             .environmentObject(MultiThreadDownloadManager())
+            .environmentObject(WebBrowserController())
             .preferredColorScheme(.dark)
     }
 }
