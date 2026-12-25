@@ -17,6 +17,7 @@
 
 import AVFoundation
 import AVKit
+import BackgroundTasks
 import CommonCrypto
 import Foundation
 import SwiftUI
@@ -25,13 +26,214 @@ import UIKit
 import UniformTypeIdentifiers
 import WebKit
 
+// MARK: - Background Configuration & Keep-Alive
+
+enum TeleGrabBackgroundConfig {
+    static let httpSessionIdentifier = "com.telegrab.pro.http.background"
+    static let processingTaskIdentifier = "com.telegrab.pro.download.processing"
+}
+
+@MainActor
+private final class BackgroundTaskSlot {
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+    var isActive: Bool {
+        taskID != .invalid
+    }
+
+    func set(_ newID: UIBackgroundTaskIdentifier) {
+        let previous = taskID
+        taskID = newID
+        if previous != .invalid && previous != newID {
+            UIApplication.shared.endBackgroundTask(previous)
+        }
+    }
+
+    func end() {
+        let current = taskID
+        taskID = .invalid
+        if current != .invalid {
+            UIApplication.shared.endBackgroundTask(current)
+        }
+    }
+}
+
+@MainActor
+final class BackgroundKeepAliveManager {
+    static let shared = BackgroundKeepAliveManager()
+
+    private var activeReasons: Set<String> = []
+    private var isSuspendedForPlayback: Bool = false
+    private var audioPlayer: AVAudioPlayer?
+    private let backgroundTaskSlot = BackgroundTaskSlot()
+    private var interruptionObserver: NSObjectProtocol?
+
+    private init() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard
+                let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                let type = AVAudioSession.InterruptionType(rawValue: rawType),
+                type == .ended
+            else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.updatePlaybackState()
+            }
+        }
+    }
+
+    func setActive(_ active: Bool, reason: String) {
+        if active {
+            activeReasons.insert(reason)
+        } else {
+            activeReasons.remove(reason)
+        }
+        updatePlaybackState()
+        if activeReasons.isEmpty {
+            endExtendedBackgroundTask()
+        }
+    }
+
+    func suspendForMediaPlayback(_ suspended: Bool) {
+        isSuspendedForPlayback = suspended
+        updatePlaybackState()
+    }
+
+    func beginExtendedBackgroundTaskIfNeeded() {
+        guard !activeReasons.isEmpty, !backgroundTaskSlot.isActive else { return }
+        let slot = backgroundTaskSlot
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: "TeleGrabBackgroundKeepAlive") {
+            Task { @MainActor in
+                slot.end()
+            }
+        }
+        slot.set(taskID)
+    }
+
+    func endExtendedBackgroundTask() {
+        backgroundTaskSlot.end()
+    }
+
+    func scheduleProcessingTaskIfNeeded() {
+        guard ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" else {
+            return
+        }
+        let request = BGProcessingTaskRequest(identifier: TeleGrabBackgroundConfig.processingTaskIdentifier)
+        request.requiresNetworkConnectivity = true
+        request.requiresExternalPower = false
+        request.earliestBeginDate = Foundation.Date(timeIntervalSinceNow: 15)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    private func updatePlaybackState() {
+        if activeReasons.isEmpty || isSuspendedForPlayback {
+            audioPlayer?.stop()
+            audioPlayer = nil
+            if activeReasons.isEmpty && !isSuspendedForPlayback {
+                try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            }
+            return
+        }
+
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+
+            if audioPlayer == nil {
+                let wavData = Self.makeSilentWAVData()
+                let player = try AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue)
+                player.numberOfLoops = -1
+                player.volume = 0.0
+                player.prepareToPlay()
+                audioPlayer = player
+            }
+            if audioPlayer?.isPlaying == false {
+                audioPlayer?.play()
+            }
+        } catch {
+            // Best-effort keep-alive; URLSession background transfers remain managed by the OS.
+        }
+    }
+
+    private static func makeSilentWAVData(sampleRate: UInt32 = 8000, durationSeconds: UInt32 = 1) -> Data {
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let blockAlign: UInt16 = numChannels * (bitsPerSample / 8)
+        let byteRate: UInt32 = sampleRate * UInt32(blockAlign)
+        let dataSize: UInt32 = sampleRate * durationSeconds * UInt32(blockAlign)
+        let chunkSize: UInt32 = 36 + dataSize
+
+        var data = Data(capacity: Int(44 + dataSize))
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        data.append(contentsOf: Array("RIFF".utf8))
+        appendLE(chunkSize)
+        data.append(contentsOf: Array("WAVE".utf8))
+        data.append(contentsOf: Array("fmt ".utf8))
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(numChannels)
+        appendLE(sampleRate)
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+        data.append(contentsOf: Array("data".utf8))
+        appendLE(dataSize)
+        data.append(Data(count: Int(dataSize)))
+        return data
+    }
+}
+
+@MainActor
+final class TeleGrabAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        _ = BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: TeleGrabBackgroundConfig.processingTaskIdentifier,
+            using: nil
+        ) { task in
+            guard let processingTask = task as? BGProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Task { @MainActor in
+                MultiThreadDownloadManager.shared.handleBackgroundProcessingTask(processingTask)
+            }
+        }
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        MultiThreadDownloadManager.shared.handleBackgroundSessionEvents(
+            identifier: identifier,
+            completionHandler: completionHandler
+        )
+    }
+}
+
 // MARK: - App Entry Point
 
 @main
 struct TeleGrabApp: App {
+    @UIApplicationDelegateAdaptor(TeleGrabAppDelegate.self) private var appDelegate
     @StateObject private var manager = TeleGrabManager()
-    @StateObject private var httpManager = MultiThreadDownloadManager()
-    @StateObject private var hlsManager = HLSDownloadManager()
+    @StateObject private var httpManager = MultiThreadDownloadManager.shared
+    @StateObject private var hlsManager = HLSDownloadManager.shared
     @StateObject private var webController = WebBrowserController()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -47,6 +249,11 @@ struct TeleGrabApp: App {
                 .onChange(of: scenePhase) { newPhase in
                     if newPhase == .active {
                         manager.refreshCompletedFiles()
+                        httpManager.synchronizeWithBackgroundSession(isInitialRestore: false)
+                        hlsManager.synchronizeActiveDownloads()
+                    } else if newPhase == .background {
+                        httpManager.handleDidEnterBackground()
+                        hlsManager.handleDidEnterBackground()
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
@@ -374,15 +581,85 @@ enum TeleGrabFormatters {
         return "+\(digits)"
     }
 
+    private static let invalidFileNameCharacterSet = CharacterSet(charactersIn: "/\\:*?\"<>|\0\n\r\t")
+
+    static func stripInvalidFileNameCharacters(_ rawName: String) -> String {
+        let filtered = rawName.unicodeScalars.filter { !invalidFileNameCharacterSet.contains($0) }
+        return String(String.UnicodeScalarView(filtered))
+    }
+
     static func sanitizeFileName(_ rawName: String) -> String {
-        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let invalidCharacters = CharacterSet(charactersIn: "/\\:\0\n\r\t")
-        let parts = trimmed.components(separatedBy: invalidCharacters)
-        var cleaned = parts.joined(separator: "_")
-        while cleaned.hasPrefix(".") {
-            cleaned.removeFirst()
+        var cleaned = stripInvalidFileNameCharacters(rawName)
+        cleaned = cleaned.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dotSet = CharacterSet(charactersIn: ".")
+        while !cleaned.isEmpty {
+            let trimmedDots = cleaned
+                .trimmingCharacters(in: dotSet)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedDots == cleaned {
+                break
+            }
+            cleaned = trimmedDots
         }
-        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned
+    }
+
+    private static func stripKnownVideoSuffixes(from raw: String, targetExtension: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffixes = Array(Set([targetExtension.lowercased(), "m3u8", "ts", "m4s"]))
+        var didStrip = true
+        while didStrip {
+            didStrip = false
+            let lower = value.lowercased()
+            for suffix in suffixes where !suffix.isEmpty {
+                let dotSuffix = ".\(suffix)"
+                if lower.hasSuffix(dotSuffix) {
+                    value = String(value.dropLast(dotSuffix.count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    didStrip = true
+                    break
+                }
+            }
+        }
+        return value
+    }
+
+    static func defaultEditableStem(from fileName: String, requiredExtension: String) -> String {
+        let cleanExt = stripInvalidFileNameCharacters(requiredExtension)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\n\r"))
+            .lowercased()
+        let targetExt = cleanExt.isEmpty ? "mp4" : cleanExt
+        let stripped = stripInvalidFileNameCharacters(fileName)
+        let withoutExt = stripKnownVideoSuffixes(from: stripped, targetExtension: targetExt)
+        return sanitizeFileName(withoutExt)
+    }
+
+    static func resolvedDownloadFileName(
+        customInput: String,
+        defaultFileName: String,
+        requiredExtension: String
+    ) -> String {
+        let cleanExt = stripInvalidFileNameCharacters(requiredExtension)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\n\r"))
+            .lowercased()
+        let targetExt = cleanExt.isEmpty ? "mp4" : cleanExt
+
+        let customStripped = stripInvalidFileNameCharacters(customInput)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let customStem = sanitizeFileName(stripKnownVideoSuffixes(from: customStripped, targetExtension: targetExt))
+        if !customStem.isEmpty {
+            return "\(customStem).\(targetExt)"
+        }
+
+        let defaultStripped = stripInvalidFileNameCharacters(defaultFileName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultStem = sanitizeFileName(stripKnownVideoSuffixes(from: defaultStripped, targetExtension: targetExt))
+        if !defaultStem.isEmpty {
+            return "\(defaultStem).\(targetExt)"
+        }
+
+        return "video.\(targetExt)"
     }
 
     static func fileExtension(forMimeType mime: String) -> String? {
@@ -1296,6 +1573,8 @@ struct HTTPActiveDownload: Identifiable, Equatable {
 
 @MainActor
 final class MultiThreadDownloadManager: NSObject, ObservableObject {
+    static let shared = MultiThreadDownloadManager()
+
     static let maxThreads: Int = 16
     static let multiThreadMinBytes: Int64 = 1_048_576
     static let assemblyBufferBytes: Int = 1_048_576
@@ -1307,9 +1586,46 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
 
     var onDownloadCompleted: (() -> Void)?
 
-    private struct ChunkTaskInfo {
+    private struct ChunkTaskInfo: Sendable {
         let downloadID: UUID
         let segment: Int
+    }
+
+    private struct PersistedChunkRange: Codable {
+        let start: Int64
+        let end: Int64
+    }
+
+    private struct PersistedHTTPDownload: Codable {
+        let id: UUID
+        let sourceURL: URL
+        let effectiveURL: URL
+        let fileName: String
+        let hasCustomFileName: Bool
+        let requestHeaders: [String: String]?
+        let totalBytes: Int64
+        let expectedBytes: Int64?
+        let validatorETag: String?
+        let threadCount: Int
+        let isRanged: Bool
+        let isPaused: Bool
+        let segmentCount: Int
+        let ranges: [String: PersistedChunkRange]
+        let finishedSegments: [String: String]
+        let completedSegmentBytes: Int64
+    }
+
+    nonisolated private static func parseTaskDescription(_ description: String?) -> ChunkTaskInfo? {
+        guard let description, !description.isEmpty else { return nil }
+        let parts = description.split(separator: ":")
+        guard parts.count >= 2,
+              let downloadID = UUID(uuidString: String(parts[0])),
+              let segment = Int(parts[1]),
+              segment >= 0
+        else {
+            return nil
+        }
+        return ChunkTaskInfo(downloadID: downloadID, segment: segment)
     }
 
     private struct ChunkRange {
@@ -1355,11 +1671,20 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
     }()
 
     private lazy var downloadSession: URLSession = {
-        let config = URLSessionConfiguration.default
+        let isPreview = ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1"
+        let config: URLSessionConfiguration
+        if isPreview {
+            config = URLSessionConfiguration.default
+        } else {
+            config = URLSessionConfiguration.background(withIdentifier: TeleGrabBackgroundConfig.httpSessionIdentifier)
+            config.isDiscretionary = false
+            config.sessionSendsLaunchEvents = true
+        }
         config.httpMaximumConnectionsPerHost = Self.maxThreads
         config.waitsForConnectivity = true
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForResource = 60 * 60 * 24
+        config.allowsCellularAccess = true
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
 
@@ -1380,45 +1705,364 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
     private var concurrencyLimitByID: [UUID: Int] = [:]
     private var segmentRetryCountsByID: [UUID: [Int: Int]] = [:]
     private var retryTasksByID: [UUID: [Int: Task<Void, Never>]] = [:]
+    private var resumeDataByID: [UUID: Data] = [:]
     private var assemblingIDs: Set<UUID> = []
     private var fallbackInProgressIDs: Set<UUID> = []
     private var cancelledIDs: Set<UUID> = []
     private var reservedDestinationPaths: Set<String> = []
+    private var backgroundCompletionHandlers: [String: () -> Void] = [:]
+    private var pendingDidFinishBackgroundIdentifiers: Set<String> = []
 
     var documentsDirectoryURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
+    nonisolated private static var backgroundStorageRootURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return appSupport.appendingPathComponent("TeleGrabBackgroundHTTP", isDirectory: true)
+    }
+
     var tempRootDirectoryURL: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("TeleGrabHTTP", isDirectory: true)
+        Self.backgroundStorageRootURL.appendingPathComponent("chunks", isDirectory: true)
     }
 
     nonisolated private static var incomingStagingDirectoryURL: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("TeleGrabHTTPIncoming", isDirectory: true)
+        backgroundStorageRootURL.appendingPathComponent("incoming", isDirectory: true)
+    }
+
+    private var persistedStateFileURL: URL {
+        Self.backgroundStorageRootURL.appendingPathComponent("state.json")
     }
 
     override init() {
         super.init()
+        prepareStorageDirectories()
+        restorePersistedState()
+        pruneOrphanedStorage()
+        if ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" {
+            _ = downloadSession
+            synchronizeWithBackgroundSession(isInitialRestore: true)
+        }
+    }
+
+    private func prepareStorageDirectories() {
         let fm = FileManager.default
-        try? fm.removeItem(at: tempRootDirectoryURL)
-        try? fm.removeItem(at: Self.incomingStagingDirectoryURL)
+        var rootURL = Self.backgroundStorageRootURL
+        try? fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: tempRootDirectoryURL, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: Self.incomingStagingDirectoryURL, withIntermediateDirectories: true)
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? rootURL.setResourceValues(resourceValues)
+    }
+
+    private func pruneOrphanedStorage() {
+        let fm = FileManager.default
+        let activeIDStrings = Set(activeDownloads.map { $0.id.uuidString })
+        if let chunkDirs = try? fm.contentsOfDirectory(
+            at: tempRootDirectoryURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for dir in chunkDirs where !activeIDStrings.contains(dir.lastPathComponent) {
+                try? fm.removeItem(at: dir)
+            }
+        }
+
+        let cutoff = Foundation.Date(timeIntervalSinceNow: -6 * 60 * 60)
+        if let stagedFiles = try? fm.contentsOfDirectory(
+            at: Self.incomingStagingDirectoryURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for file in stagedFiles {
+                let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                let fileDate = values?.contentModificationDate ?? values?.creationDate ?? Foundation.Date.distantPast
+                if fileDate < cutoff {
+                    try? fm.removeItem(at: file)
+                }
+            }
+        }
+    }
+
+    private func persistState() {
+        prepareStorageDirectories()
+        let snapshots: [PersistedHTTPDownload] = activeDownloads.map { item in
+            let id = item.id
+            let encodedRanges = (segmentRangesByID[id] ?? [:]).reduce(into: [String: PersistedChunkRange]()) { acc, pair in
+                acc[String(pair.key)] = PersistedChunkRange(start: pair.value.start, end: pair.value.end)
+            }
+            let encodedFinished = (finishedSegmentsByID[id] ?? [:]).reduce(into: [String: String]()) { acc, pair in
+                acc[String(pair.key)] = pair.value.lastPathComponent
+            }
+            let completedBytes = completedSegmentBytesByID[id] ?? 0
+            return PersistedHTTPDownload(
+                id: id,
+                sourceURL: item.sourceURL,
+                effectiveURL: effectiveURLByID[id] ?? item.sourceURL,
+                fileName: item.fileName,
+                hasCustomFileName: hasCustomFileNameByID[id] ?? false,
+                requestHeaders: requestHeadersByID[id],
+                totalBytes: item.totalBytes,
+                expectedBytes: expectedBytesByID[id],
+                validatorETag: validatorETagByID[id],
+                threadCount: item.threadCount,
+                isRanged: item.isRanged,
+                isPaused: item.phase == .paused,
+                segmentCount: segmentCountByID[id] ?? max(1, item.threadCount),
+                ranges: encodedRanges,
+                finishedSegments: encodedFinished,
+                completedSegmentBytes: completedBytes
+            )
+        }
+
+        do {
+            let data = try JSONEncoder().encode(snapshots)
+            try data.write(to: persistedStateFileURL, options: [.atomic])
+        } catch {
+            // Best-effort persistence for background recovery.
+        }
+    }
+
+    private func restorePersistedState() {
+        let fm = FileManager.default
+        guard let data = try? Data(contentsOf: persistedStateFileURL),
+              let decoded = try? JSONDecoder().decode([PersistedHTTPDownload].self, from: data)
+        else {
+            return
+        }
+
+        var restoredEntries: [HTTPActiveDownload] = []
+        for record in decoded {
+            let id = record.id
+            var ranges: [Int: ChunkRange] = [:]
+            for (key, value) in record.ranges {
+                if let seg = Int(key), value.end >= value.start {
+                    ranges[seg] = ChunkRange(start: value.start, end: value.end)
+                }
+            }
+
+            var finished: [Int: URL] = [:]
+            var recomputedCompletedBytes: Int64 = 0
+            for (key, _) in record.finishedSegments {
+                guard let seg = Int(key) else { continue }
+                let partURL = chunkFileURL(for: id, segment: seg)
+                if fm.fileExists(atPath: partURL.path) {
+                    finished[seg] = partURL
+                    if let range = ranges[seg] {
+                        recomputedCompletedBytes += range.length
+                    } else if let size = ((try? fm.attributesOfItem(atPath: partURL.path)[.size]) as? NSNumber)?.int64Value {
+                        recomputedCompletedBytes += max(0, size)
+                    }
+                }
+            }
+
+            let effectiveCompletedBytes = record.isRanged ? recomputedCompletedBytes : max(0, record.completedSegmentBytes)
+            let resolvedTotal = max(0, record.expectedBytes ?? record.totalBytes)
+
+            effectiveURLByID[id] = record.effectiveURL
+            hasCustomFileNameByID[id] = record.hasCustomFileName
+            if let headers = record.requestHeaders, !headers.isEmpty {
+                requestHeadersByID[id] = headers
+            }
+            if resolvedTotal > 0 {
+                expectedBytesByID[id] = resolvedTotal
+            }
+            if let eTag = record.validatorETag {
+                validatorETagByID[id] = eTag
+            }
+            segmentCountByID[id] = record.segmentCount
+            if !ranges.isEmpty {
+                segmentRangesByID[id] = ranges
+            }
+            finishedSegmentsByID[id] = finished
+            completedSegmentBytesByID[id] = effectiveCompletedBytes
+            taskReceivedBytesByID[id] = [:]
+            concurrencyLimitByID[id] = record.threadCount
+            segmentRetryCountsByID[id] = [:]
+            speedWindowsByID[id] = []
+
+            let entry = HTTPActiveDownload(
+                id: id,
+                sourceURL: record.sourceURL,
+                fileName: record.fileName,
+                downloadedBytes: min(resolvedTotal > 0 ? resolvedTotal : effectiveCompletedBytes, effectiveCompletedBytes),
+                totalBytes: resolvedTotal,
+                speedBytesPerSecond: 0,
+                phase: record.isPaused ? .paused : .downloading,
+                threadCount: record.threadCount,
+                isRanged: record.isRanged
+            )
+            restoredEntries.append(entry)
+        }
+
+        activeDownloads = restoredEntries
     }
 
     func prepareForTermination() {
-        for task in tasksByTaskID.values {
-            task.cancel()
-        }
         for retryMap in retryTasksByID.values {
             for retryTask in retryMap.values {
                 retryTask.cancel()
             }
         }
-        taskInfoByTaskID.removeAll()
-        tasksByTaskID.removeAll()
         retryTasksByID.removeAll()
-        let fm = FileManager.default
-        try? fm.removeItem(at: tempRootDirectoryURL)
-        try? fm.removeItem(at: Self.incomingStagingDirectoryURL)
+        persistState()
+    }
+
+    func handleBackgroundSessionEvents(identifier: String, completionHandler: @escaping () -> Void) {
+        guard identifier == TeleGrabBackgroundConfig.httpSessionIdentifier else {
+            completionHandler()
+            return
+        }
+        backgroundCompletionHandlers[identifier] = completionHandler
+        _ = downloadSession
+        synchronizeWithBackgroundSession(isInitialRestore: false)
+    }
+
+    private func handleDidFinishBackgroundSessionEvents(identifier: String?) {
+        let resolvedID = identifier ?? TeleGrabBackgroundConfig.httpSessionIdentifier
+        pendingDidFinishBackgroundIdentifiers.insert(resolvedID)
+        flushBackgroundCompletionHandlersIfReady()
+    }
+
+    private func flushBackgroundCompletionHandlersIfReady() {
+        guard assemblingIDs.isEmpty else { return }
+        let readyIDs = Array(pendingDidFinishBackgroundIdentifiers)
+        for id in readyIDs {
+            pendingDidFinishBackgroundIdentifiers.remove(id)
+            if let handler = backgroundCompletionHandlers.removeValue(forKey: id) {
+                handler()
+            }
+        }
+    }
+
+    func handleDidEnterBackground() {
+        persistState()
+        if !assemblingIDs.isEmpty {
+            BackgroundKeepAliveManager.shared.setActive(true, reason: "http_assembly")
+            BackgroundKeepAliveManager.shared.beginExtendedBackgroundTaskIfNeeded()
+        }
+        if !activeDownloads.isEmpty {
+            BackgroundKeepAliveManager.shared.scheduleProcessingTaskIfNeeded()
+        }
+    }
+
+    func handleBackgroundProcessingTask(_ task: BGProcessingTask) {
+        var finished = false
+        @MainActor func finish(_ success: Bool) {
+            guard !finished else { return }
+            finished = true
+            task.setTaskCompleted(success: success)
+        }
+
+        task.expirationHandler = {
+            Task { @MainActor [weak self] in
+                self?.persistState()
+                finish(false)
+            }
+        }
+
+        synchronizeWithBackgroundSession(isInitialRestore: false) { [weak self] in
+            HLSDownloadManager.shared.synchronizeActiveDownloads()
+            self?.persistState()
+            finish(true)
+        }
+    }
+
+    func synchronizeWithBackgroundSession(isInitialRestore: Bool, completion: (() -> Void)? = nil) {
+        downloadSession.getAllTasks { [weak self] tasks in
+            let snapshot: [(task: URLSessionDownloadTask, taskID: Int, state: URLSessionTask.State, received: Int64, expected: Int64, info: ChunkTaskInfo?)] = tasks.compactMap { task in
+                guard let downloadTask = task as? URLSessionDownloadTask else { return nil }
+                return (
+                    task: downloadTask,
+                    taskID: downloadTask.taskIdentifier,
+                    state: downloadTask.state,
+                    received: downloadTask.countOfBytesReceived,
+                    expected: downloadTask.countOfBytesExpectedToReceive,
+                    info: Self.parseTaskDescription(downloadTask.taskDescription)
+                )
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completion?()
+                    return
+                }
+                var liveTaskIDsByDownload: [UUID: Set<Int>] = [:]
+                var hasRunningByDownload: [UUID: Bool] = [:]
+                var hasSuspendedByDownload: [UUID: Bool] = [:]
+
+                for entry in snapshot {
+                    guard let info = entry.info,
+                          !self.cancelledIDs.contains(info.downloadID),
+                          self.activeDownloads.contains(where: { $0.id == info.downloadID })
+                    else {
+                        continue
+                    }
+
+                    self.taskInfoByTaskID[entry.taskID] = info
+                    self.tasksByTaskID[entry.taskID] = entry.task
+                    liveTaskIDsByDownload[info.downloadID, default: []].insert(entry.taskID)
+
+                    if self.finishedSegmentsByID[info.downloadID]?[info.segment] == nil {
+                        self.taskReceivedBytesByID[info.downloadID, default: [:]][entry.taskID] = max(0, entry.received)
+                    }
+
+                    let isSingle = (self.segmentCountByID[info.downloadID] ?? 1) == 1
+                    if isSingle && entry.expected > 0 && (self.expectedBytesByID[info.downloadID] ?? 0) <= 0 {
+                        self.expectedBytesByID[info.downloadID] = entry.expected
+                    }
+
+                    if entry.state == .running {
+                        hasRunningByDownload[info.downloadID] = true
+                    } else if entry.state == .suspended {
+                        hasSuspendedByDownload[info.downloadID] = true
+                    }
+                }
+
+                let activeIDs = self.activeDownloads.map(\.id)
+                for id in activeIDs {
+                    let liveIDs = liveTaskIDsByDownload[id] ?? []
+                    if var byteMap = self.taskReceivedBytesByID[id] {
+                        byteMap = byteMap.filter { liveIDs.contains($0.key) }
+                        self.taskReceivedBytesByID[id] = byteMap
+                    }
+
+                    if let index = self.activeDownloads.firstIndex(where: { $0.id == id }),
+                       !self.assemblingIDs.contains(id) {
+                        let hasRunning = hasRunningByDownload[id] == true
+                        let hasSuspended = hasSuspendedByDownload[id] == true
+                        let hasPendingRetries = !(self.retryTasksByID[id]?.isEmpty ?? true)
+                        let segmentCount = self.segmentCountByID[id] ?? 1
+                        let finishedCount = self.finishedSegmentsByID[id]?.count ?? 0
+                        let isReadyToAssemble = self.activeDownloads[index].isRanged && finishedCount == segmentCount
+
+                        if hasRunning {
+                            self.activeDownloads[index].phase = .downloading
+                        } else if hasSuspended && !hasRunning {
+                            self.activeDownloads[index].phase = .paused
+                            self.activeDownloads[index].speedBytesPerSecond = 0
+                        } else if isInitialRestore && liveIDs.isEmpty && !hasPendingRetries && !isReadyToAssemble {
+                            self.activeDownloads[index].phase = .paused
+                            self.activeDownloads[index].speedBytesPerSecond = 0
+                        }
+                    }
+
+                    if let window = self.speedWindowsByID[id],
+                       let last = window.last,
+                       Foundation.Date().timeIntervalSince(last.date) > 5.0 {
+                        self.speedWindowsByID[id] = []
+                    }
+
+                    self.updateAggregateProgress(for: id, force: true)
+                    self.assembleIfReady(for: id)
+                }
+
+                self.persistState()
+                self.onDownloadCompleted?()
+                completion?()
+            }
+        }
     }
 
     private func tempDirectoryURL(for id: UUID) -> URL {
@@ -1499,6 +2143,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
         } else {
             startSingleStreamDownload(id: downloadID)
         }
+        persistState()
     }
 
     func togglePause(id: UUID) {
@@ -1519,6 +2164,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
             for task in liveTasks where task.state == .running {
                 task.suspend()
             }
+            persistState()
         } else if activeDownloads[index].phase == .paused {
             activeDownloads[index].phase = .downloading
             speedWindowsByID[id] = nil
@@ -1534,6 +2180,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
             } else if liveTasks.isEmpty {
                 startSingleStreamDownload(id: id)
             }
+            persistState()
         }
     }
 
@@ -1547,6 +2194,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
         } else {
             clearTrackingMaps(for: id)
         }
+        persistState()
     }
 
     // MARK: - HEAD Inspection & Filename Resolution
@@ -1809,20 +2457,25 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
             return
         }
 
-        var request = URLRequest(url: url)
-        for (field, value) in requestHeadersByID[id] ?? [:] {
-            request.setValue(value, forHTTPHeaderField: field)
-        }
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 60 * 60
-
         segmentCountByID[id] = 1
         completedSegmentBytesByID[id] = 0
         taskReceivedBytesByID[id] = [:]
         speedWindowsByID[id] = []
 
-        let task = downloadSession.downloadTask(with: request)
+        let task: URLSessionDownloadTask
+        if let resumeData = resumeDataByID.removeValue(forKey: id) {
+            task = downloadSession.downloadTask(withResumeData: resumeData)
+        } else {
+            var request = URLRequest(url: url)
+            for (field, value) in requestHeadersByID[id] ?? [:] {
+                request.setValue(value, forHTTPHeaderField: field)
+            }
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = 60 * 60
+            task = downloadSession.downloadTask(with: request)
+        }
+
         task.taskDescription = "\(id.uuidString):0:1"
         taskInfoByTaskID[task.taskIdentifier] = ChunkTaskInfo(downloadID: id, segment: 0)
         tasksByTaskID[task.taskIdentifier] = task
@@ -1850,6 +2503,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
         segmentRetryCountsByID.removeValue(forKey: id)
         validatorETagByID.removeValue(forKey: id)
         concurrencyLimitByID.removeValue(forKey: id)
+        resumeDataByID.removeValue(forKey: id)
 
         activeDownloads[index].isRanged = false
         activeDownloads[index].threadCount = 1
@@ -1859,6 +2513,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
 
         fallbackInProgressIDs.remove(id)
         startSingleStreamDownload(id: id)
+        persistState()
     }
 
     // MARK: - Progress, Completion & Retries
@@ -1929,16 +2584,17 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
 
     private func handleCompletedDownloadTask(
         taskIdentifier: Int,
+        fallbackInfo: ChunkTaskInfo?,
         metadata: CompletedResponseMetadata,
         stagingURL: URL
     ) {
         let fm = FileManager.default
-        guard let info = taskInfoByTaskID.removeValue(forKey: taskIdentifier) else {
-            tasksByTaskID.removeValue(forKey: taskIdentifier)
+        let resolvedInfo = taskInfoByTaskID.removeValue(forKey: taskIdentifier) ?? fallbackInfo
+        tasksByTaskID.removeValue(forKey: taskIdentifier)
+        guard let info = resolvedInfo else {
             try? fm.removeItem(at: stagingURL)
             return
         }
-        tasksByTaskID.removeValue(forKey: taskIdentifier)
 
         let id = info.downloadID
         guard !cancelledIDs.contains(id),
@@ -1982,9 +2638,16 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
                 sourceURL: url,
                 fallbackID: id
             )
+            persistState()
         }
 
         if isRanged {
+            if finishedSegmentsByID[id]?[info.segment] != nil {
+                try? fm.removeItem(at: stagingURL)
+                taskReceivedBytesByID[id]?[taskIdentifier] = nil
+                assembleIfReady(for: id)
+                return
+            }
             guard metadata.hasHTTPResponse else {
                 try? fm.removeItem(at: stagingURL)
                 fallbackToSingleStream(id: id)
@@ -2059,6 +2722,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
 
                 schedulePendingRanges(for: id)
                 updateAggregateProgress(for: id, force: true)
+                persistState()
                 assembleIfReady(for: id)
             } catch {
                 try? fm.removeItem(at: stagingURL)
@@ -2083,6 +2747,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
                 )
                 activeDownloads.removeAll { $0.id == id }
                 cleanupDownloadState(id: id, deleteTempFiles: true)
+                persistState()
                 onDownloadCompleted?()
             } catch {
                 try? fm.removeItem(at: stagingURL)
@@ -2093,25 +2758,28 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
 
     private func handleTaskError(
         taskIdentifier: Int,
+        fallbackInfo: ChunkTaskInfo?,
         domain: String,
         code: Int,
-        localizedDescription: String
+        localizedDescription: String,
+        resumeData: Data?
     ) {
-        guard let info = taskInfoByTaskID.removeValue(forKey: taskIdentifier) else {
-            tasksByTaskID.removeValue(forKey: taskIdentifier)
+        let resolvedInfo = taskInfoByTaskID.removeValue(forKey: taskIdentifier) ?? fallbackInfo
+        tasksByTaskID.removeValue(forKey: taskIdentifier)
+        guard let info = resolvedInfo else {
             return
         }
-        tasksByTaskID.removeValue(forKey: taskIdentifier)
 
         let id = info.downloadID
         guard !cancelledIDs.contains(id),
               !fallbackInProgressIDs.contains(id),
-              let item = activeDownloads.first(where: { $0.id == id }),
-              item.phase != .paused
+              let itemIndex = activeDownloads.firstIndex(where: { $0.id == id }),
+              activeDownloads[itemIndex].phase != .paused
         else {
             return
         }
 
+        let item = activeDownloads[itemIndex]
         taskReceivedBytesByID[id]?[taskIdentifier] = nil
 
         let transientCodes: Set<Int> = [
@@ -2120,7 +2788,8 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
             NSURLErrorNotConnectedToInternet,
             NSURLErrorCannotConnectToHost,
             NSURLErrorCannotFindHost,
-            NSURLErrorDNSLookupFailed
+            NSURLErrorDNSLookupFailed,
+            NSURLErrorBackgroundSessionWasDisconnected
         ]
 
         if item.isRanged && domain == NSURLErrorDomain && transientCodes.contains(code) {
@@ -2131,6 +2800,14 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
                 retryAfterHeader: nil,
                 reason: localizedDescription
             )
+        } else if !item.isRanged && domain == NSURLErrorDomain && transientCodes.contains(code),
+                  let resumeData {
+            resumeDataByID[id] = resumeData
+            activeDownloads[itemIndex].phase = .paused
+            activeDownloads[itemIndex].speedBytesPerSecond = 0
+            speedWindowsByID[id] = nil
+            persistState()
+            downloadErrorMessage = "Download paused (\(localizedDescription)). Tap resume to continue."
         } else {
             failDownload(id: id, message: localizedDescription)
         }
@@ -2158,7 +2835,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
         }
 
         if attempt > Self.maxSegmentRetries {
-            // Preserve completed chunks in tmp/ and pause so the user can resume later.
+            // Preserve completed chunks in Application Support so the user can resume later.
             activeDownloads[index].phase = .paused
             activeDownloads[index].speedBytesPerSecond = 0
             speedWindowsByID[id] = nil
@@ -2166,6 +2843,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
             for task in tasksForDownload(id) where task.state == .running {
                 task.suspend()
             }
+            persistState()
             downloadErrorMessage = "Chunk \(segment + 1) paused after \(Self.maxSegmentRetries) retries (\(reason)). Tap resume to continue."
             return
         }
@@ -2229,13 +2907,15 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
         let destinationURL = uniqueDestinationURL(for: activeDownloads[index].fileName)
         reservedDestinationPaths.insert(destinationURL.path)
 
-        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
-        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "TeleGrabAssemble") {
-            if bgTaskID != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTaskID)
-                bgTaskID = .invalid
+        let bgTaskSlot = BackgroundTaskSlot()
+        BackgroundKeepAliveManager.shared.setActive(true, reason: "http_assembly")
+        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "TeleGrabAssemble") { [weak self] in
+            Task { @MainActor [weak self] in
+                bgTaskSlot.end()
+                self?.flushBackgroundCompletionHandlersIfReady()
             }
         }
+        bgTaskSlot.set(bgTaskID)
 
         let orderedSegments: [(URL, Int64)] = (0..<segmentCount).compactMap { segment in
             guard let partURL = finished[segment], let range = ranges[segment] else { return nil }
@@ -2244,10 +2924,9 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
         guard orderedSegments.count == segmentCount else {
             reservedDestinationPaths.remove(destinationURL.path)
             assemblingIDs.remove(id)
-            if bgTaskID != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTaskID)
-                bgTaskID = .invalid
-            }
+            bgTaskSlot.end()
+            BackgroundKeepAliveManager.shared.setActive(!assemblingIDs.isEmpty, reason: "http_assembly")
+            flushBackgroundCompletionHandlersIfReady()
             failDownload(id: id, message: "Missing downloaded chunks required for assembly.")
             return
         }
@@ -2256,9 +2935,10 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
 
         Task { @MainActor [weak self] in
             defer {
-                if bgTaskID != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTaskID)
-                    bgTaskID = .invalid
+                bgTaskSlot.end()
+                if let self {
+                    BackgroundKeepAliveManager.shared.setActive(!self.assemblingIDs.isEmpty, reason: "http_assembly")
+                    self.flushBackgroundCompletionHandlersIfReady()
                 }
             }
 
@@ -2336,11 +3016,13 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
                 if self.cancelledIDs.contains(id) {
                     try? FileManager.default.removeItem(at: destinationURL)
                     self.cleanupDownloadState(id: id, deleteTempFiles: true)
+                    self.persistState()
                     return
                 }
 
                 self.activeDownloads.removeAll { $0.id == id }
                 self.cleanupDownloadState(id: id, deleteTempFiles: true)
+                self.persistState()
                 self.onDownloadCompleted?()
             } catch {
                 guard let self else { return }
@@ -2351,6 +3033,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
                 let wasCancelled = self.cancelledIDs.contains(id)
                 self.activeDownloads.removeAll { $0.id == id }
                 self.cleanupDownloadState(id: id, deleteTempFiles: true)
+                self.persistState()
                 if !wasCancelled {
                     self.downloadErrorMessage = "Failed to assemble downloaded file: \(error.localizedDescription)"
                 }
@@ -2386,6 +3069,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
         cancelRetryTasks(for: id)
         activeDownloads.removeAll { $0.id == id }
         cleanupDownloadState(id: id, deleteTempFiles: true)
+        persistState()
         downloadErrorMessage = message
     }
 
@@ -2404,6 +3088,7 @@ final class MultiThreadDownloadManager: NSObject, ObservableObject {
         lastProgressPublishUptimeByID.removeValue(forKey: id)
         concurrencyLimitByID.removeValue(forKey: id)
         segmentRetryCountsByID.removeValue(forKey: id)
+        resumeDataByID.removeValue(forKey: id)
         fallbackInProgressIDs.remove(id)
     }
 
@@ -2442,8 +3127,15 @@ extension MultiThreadDownloadManager: URLSessionDownloadDelegate {
         totalBytesExpectedToWrite: Int64
     ) {
         let taskID = downloadTask.taskIdentifier
+        let fallbackInfo = Self.parseTaskDescription(downloadTask.taskDescription)
         Task { @MainActor [weak self] in
-            guard let self, let info = self.taskInfoByTaskID[taskID] else { return }
+            guard let self, let info = self.taskInfoByTaskID[taskID] ?? fallbackInfo else { return }
+            if self.taskInfoByTaskID[taskID] == nil {
+                self.taskInfoByTaskID[taskID] = info
+            }
+            if self.tasksByTaskID[taskID] == nil {
+                self.tasksByTaskID[taskID] = downloadTask
+            }
             let isSingle = (self.segmentCountByID[info.downloadID] ?? 1) == 1
             self.updateAggregateProgress(
                 for: info.downloadID,
@@ -2465,6 +3157,7 @@ extension MultiThreadDownloadManager: URLSessionDownloadDelegate {
         let stagingDir = Self.incomingStagingDirectoryURL
         let stagingURL = stagingDir.appendingPathComponent("\(UUID().uuidString).download")
         let taskID = downloadTask.taskIdentifier
+        let fallbackInfo = Self.parseTaskDescription(downloadTask.taskDescription)
 
         do {
             try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
@@ -2478,8 +3171,10 @@ extension MultiThreadDownloadManager: URLSessionDownloadDelegate {
             try? fm.removeItem(at: stagingURL)
             let reason = error.localizedDescription
             Task { @MainActor [weak self] in
-                guard let self, let info = self.taskInfoByTaskID.removeValue(forKey: taskID) else { return }
+                guard let self else { return }
+                let resolvedInfo = self.taskInfoByTaskID.removeValue(forKey: taskID) ?? fallbackInfo
                 self.tasksByTaskID.removeValue(forKey: taskID)
+                guard let info = resolvedInfo else { return }
                 self.failDownload(id: info.downloadID, message: "Could not stage downloaded data: \(reason)")
             }
             return
@@ -2502,6 +3197,7 @@ extension MultiThreadDownloadManager: URLSessionDownloadDelegate {
         Task { @MainActor [weak self] in
             self?.handleCompletedDownloadTask(
                 taskIdentifier: taskID,
+                fallbackInfo: fallbackInfo,
                 metadata: metadata,
                 stagingURL: stagingURL
             )
@@ -2519,16 +3215,27 @@ extension MultiThreadDownloadManager: URLSessionDownloadDelegate {
             return
         }
         let taskID = task.taskIdentifier
+        let fallbackInfo = Self.parseTaskDescription(task.taskDescription)
         let domain = nsError.domain
         let code = nsError.code
         let message = error.localizedDescription
+        let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         Task { @MainActor [weak self] in
             self?.handleTaskError(
                 taskIdentifier: taskID,
+                fallbackInfo: fallbackInfo,
                 domain: domain,
                 code: code,
-                localizedDescription: message
+                localizedDescription: message,
+                resumeData: resumeData
             )
+        }
+    }
+
+    nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        let identifier = session.configuration.identifier
+        Task { @MainActor [weak self] in
+            self?.handleDidFinishBackgroundSessionEvents(identifier: identifier)
         }
     }
 }
@@ -2613,6 +3320,8 @@ struct HLSActiveDownload: Identifiable, Equatable {
 
 @MainActor
 final class HLSDownloadManager: ObservableObject {
+    static let shared = HLSDownloadManager()
+
     static let maxConcurrentWorkers: Int = 12
     static let outputFormatDefaultsKey: String = "hlsOutputFormat"
     private static let maxSegmentRetries: Int = 3
@@ -2716,6 +3425,43 @@ final class HLSDownloadManager: ObservableObject {
         jobsByID.removeAll()
         activeExportSessions.removeAll()
         try? FileManager.default.removeItem(at: tempRootDirectoryURL)
+        updateBackgroundKeepAlive()
+    }
+
+    private func updateBackgroundKeepAlive() {
+        let hasRunning = activeDownloads.contains { !$0.isPaused }
+        BackgroundKeepAliveManager.shared.setActive(hasRunning, reason: "hls")
+    }
+
+    func handleDidEnterBackground() {
+        updateBackgroundKeepAlive()
+        if activeDownloads.contains(where: { !$0.isPaused }) {
+            BackgroundKeepAliveManager.shared.beginExtendedBackgroundTaskIfNeeded()
+            BackgroundKeepAliveManager.shared.scheduleProcessingTaskIfNeeded()
+        }
+    }
+
+    func synchronizeActiveDownloads() {
+        let now = Foundation.Date()
+        let activeIDs = activeDownloads.map(\.id)
+        for id in activeIDs {
+            guard let idx = activeDownloads.firstIndex(where: { $0.id == id }),
+                  var job = jobsByID[id]
+            else {
+                continue
+            }
+            if let last = job.speedWindow.last, now.timeIntervalSince(last.date) > 5.0 {
+                job.speedWindow = []
+                activeDownloads[idx].speedBytesPerSecond = 0
+            }
+            activeDownloads[idx].downloadedSegments = job.completedIndices.count
+            activeDownloads[idx].downloadedBytes = job.downloadedBytes
+            jobsByID[id] = job
+            if activeDownloads[idx].phase == .downloading {
+                scheduleNextSegments(for: id)
+            }
+        }
+        updateBackgroundKeepAlive()
     }
 
     private func tempDirectoryURL(for id: UUID) -> URL {
@@ -2829,6 +3575,7 @@ final class HLSDownloadManager: ObservableObject {
                 lastPublishUptime: 0
             )
             activeDownloads.insert(entry, at: 0)
+            updateBackgroundKeepAlive()
             scheduleNextSegments(for: downloadID)
         } catch {
             downloadErrorMessage = "HLS error: \(error.localizedDescription)"
@@ -2861,10 +3608,12 @@ final class HLSDownloadManager: ObservableObject {
                 job.pendingIndices = requeue + job.pendingIndices.filter { !inFlight.contains($0) }
             }
             jobsByID[id] = job
+            updateBackgroundKeepAlive()
         } else if activeDownloads[index].phase == .paused {
             activeDownloads[index].phase = .downloading
             job.speedWindow = []
             jobsByID[id] = job
+            updateBackgroundKeepAlive()
             scheduleNextSegments(for: id)
             if job.completedIndices.count == job.segments.count {
                 finalizeDownload(for: id)
@@ -2889,6 +3638,7 @@ final class HLSDownloadManager: ObservableObject {
             try? FileManager.default.removeItem(at: tempDir)
             cancelledIDs.remove(id)
         }
+        updateBackgroundKeepAlive()
     }
 
     // MARK: - Playlist Fetching & Parsing
@@ -3243,6 +3993,7 @@ final class HLSDownloadManager: ObservableObject {
 
         activeDownloads[activeIndex].phase = .paused
         activeDownloads[activeIndex].speedBytesPerSecond = 0
+        updateBackgroundKeepAlive()
         downloadErrorMessage = "HLS segment \(segmentIndex + 1) failed (\(reason)). Paused — tap resume to retry."
     }
 
@@ -3417,6 +4168,7 @@ final class HLSDownloadManager: ObservableObject {
         jobsByID.removeValue(forKey: id)
         activeDownloads.removeAll { $0.id == id }
         try? FileManager.default.removeItem(at: tempDir)
+        updateBackgroundKeepAlive()
     }
 
     // MARK: - Networking & Crypto Helpers
@@ -4339,7 +5091,7 @@ private enum DownloadSourceBadge: Equatable {
         case .telegram:
             return "TG"
         case .http(let threads, let isRanged):
-            return (isRanged && threads > 1) ? "HTTP · \(threads)T" : "HTTP · 1T"
+            return (isRanged && threads > 1) ? "HTTP · \(threads)T · BG" : "HTTP · 1T · BG"
         case .hls(let totalSegments):
             return totalSegments > 0 ? "HLS · \(totalSegments) segs" : "HLS"
         }
@@ -5376,6 +6128,7 @@ private struct VideoPlayerSheet: View {
         }
         .background(TeleGrabTheme.background.ignoresSafeArea())
         .onAppear {
+            BackgroundKeepAliveManager.shared.suspendForMediaPlayback(true)
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
             let avPlayer = AVPlayer(url: item.url)
@@ -5385,6 +6138,7 @@ private struct VideoPlayerSheet: View {
         .onDisappear {
             player?.pause()
             player = nil
+            BackgroundKeepAliveManager.shared.suspendForMediaPlayback(false)
         }
     }
 }
@@ -5506,9 +6260,35 @@ struct SniffedMediaItem: Identifiable, Equatable {
     let fileName: String
     let mimeType: String
     let detectionSource: String
+    let pageTitle: String?
     let referer: String?
     let userAgent: String?
     let detectedAt: Foundation.Date
+
+    var preferredDownloadExtension: String {
+        switch kind {
+        case .mp4, .video:
+            return "mp4"
+        case .mov:
+            return "mov"
+        case .m4v:
+            return "m4v"
+        case .webm:
+            return "webm"
+        case .mkv:
+            return "mkv"
+        case .m3u8:
+            let raw = UserDefaults.standard.string(forKey: HLSDownloadManager.outputFormatDefaultsKey) ?? HLSOutputFormat.mp4.rawValue
+            return (HLSOutputFormat(rawValue: raw) ?? .mp4).rawValue
+        case .audio:
+            let ext = url.pathExtension.lowercased()
+            return ext.isEmpty ? "m4a" : ext
+        }
+    }
+
+    var defaultEditableStem: String {
+        TeleGrabFormatters.defaultEditableStem(from: fileName, requiredExtension: preferredDownloadExtension)
+    }
 
     var sourceLabel: String {
         switch detectionSource.lowercased() {
@@ -6177,7 +6957,8 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
         mimeType: String,
         source: String,
         pageURL: String?,
-        suggestedName: String? = nil
+        suggestedName: String? = nil,
+        pageTitle: String? = nil
     ) {
         guard let kind = SniffedMediaKind.detect(url: url, mimeType: mimeType, sourceHint: source) else {
             return
@@ -6187,20 +6968,62 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
         guard !seenMediaIDs.contains(normalizedID) else { return }
         seenMediaIDs.insert(normalizedID)
 
-        let rawName = suggestedName ?? url.lastPathComponent
-        let decodedName = rawName.removingPercentEncoding ?? rawName
-        let sanitized = TeleGrabFormatters.sanitizeFileName(decodedName)
-        let displayName: String
-        if !sanitized.isEmpty && sanitized != "/" {
-            let hasExt = !(sanitized as NSString).pathExtension.isEmpty
-            if hasExt || kind == .video || kind == .audio {
-                displayName = sanitized
-            } else {
-                displayName = "\(sanitized).\(kind.rawValue.lowercased())"
+        let requiredExt: String = {
+            switch kind {
+            case .mp4, .video:
+                return "mp4"
+            case .mov:
+                return "mov"
+            case .m4v:
+                return "m4v"
+            case .webm:
+                return "webm"
+            case .mkv:
+                return "mkv"
+            case .m3u8:
+                let raw = UserDefaults.standard.string(forKey: HLSDownloadManager.outputFormatDefaultsKey) ?? HLSOutputFormat.mp4.rawValue
+                return (HLSOutputFormat(rawValue: raw) ?? .mp4).rawValue
+            case .audio:
+                let ext = url.pathExtension.lowercased()
+                return ext.isEmpty ? "m4a" : ext
             }
-        } else {
-            displayName = "media_\(detectedMedia.count + 1).\(kind.rawValue.lowercased())"
+        }()
+
+        let genericNames: Set<String> = [
+            "", "index", "master", "playlist", "stream", "video", "manifest",
+            "chunklist", "media", "watch", "play", "player", "download", "file",
+            "hls", "live", "source", "embed", "unknown"
+        ]
+        let isMeaningful: (String) -> Bool = { raw in
+            let stem = TeleGrabFormatters.defaultEditableStem(from: raw, requiredExtension: requiredExt).lowercased()
+            return !stem.isEmpty && !genericNames.contains(stem)
         }
+
+        let cleanSuggested = suggestedName.map { $0.removingPercentEncoding ?? $0 }
+            .map { TeleGrabFormatters.sanitizeFileName($0) } ?? ""
+        let rawLeaf = url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
+        let cleanLeaf = (rawLeaf == "/") ? "" : TeleGrabFormatters.sanitizeFileName(rawLeaf)
+        let rawPageTitle = pageTitle.map { TeleGrabFormatters.sanitizeFileName($0) } ?? ""
+        let cappedPageTitle = String(rawPageTitle.prefix(80)).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let chosenDefault: String
+        if !cleanSuggested.isEmpty && isMeaningful(cleanSuggested) {
+            chosenDefault = cleanSuggested
+        } else if !cleanLeaf.isEmpty && isMeaningful(cleanLeaf) {
+            chosenDefault = cleanLeaf
+        } else if !cappedPageTitle.isEmpty {
+            chosenDefault = cappedPageTitle
+        } else if !cleanLeaf.isEmpty {
+            chosenDefault = cleanLeaf
+        } else {
+            chosenDefault = "media_\(detectedMedia.count + 1)"
+        }
+
+        let displayName = TeleGrabFormatters.resolvedDownloadFileName(
+            customInput: "",
+            defaultFileName: chosenDefault,
+            requiredExtension: requiredExt
+        )
 
         let item = SniffedMediaItem(
             id: normalizedID,
@@ -6209,6 +7032,7 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
             fileName: displayName,
             mimeType: mimeType,
             detectionSource: source,
+            pageTitle: cappedPageTitle.isEmpty ? nil : cappedPageTitle,
             referer: pageURL ?? currentPageURL ?? initiatingPageURL,
             userAgent: userAgent,
             detectedAt: Foundation.Date()
@@ -6243,8 +7067,15 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
         let mimeType = (body["mimeType"] as? String) ?? ""
         let source = (body["source"] as? String) ?? "unknown"
         let pageURL = (body["pageURL"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let msgPageTitle = (body["pageTitle"] as? String).flatMap { $0.isEmpty ? nil : $0 }
 
-        recordMedia(url: url, mimeType: mimeType, source: source, pageURL: pageURL)
+        recordMedia(
+            url: url,
+            mimeType: mimeType,
+            source: source,
+            pageURL: pageURL,
+            pageTitle: msgPageTitle ?? (self.pageTitle.isEmpty ? nil : self.pageTitle)
+        )
     }
 
     // MARK: - WKNavigationDelegate
@@ -6328,7 +7159,8 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
                 mimeType: mimeType,
                 source: "navigation",
                 pageURL: initiatingPageURL ?? currentPageURL,
-                suggestedName: navigationResponse.response.suggestedFilename
+                suggestedName: navigationResponse.response.suggestedFilename,
+                pageTitle: self.pageTitle.isEmpty ? nil : self.pageTitle
             )
             if !navigationResponse.canShowMIMEType || isAttachment {
                 shouldOpenMediaSheet = true
@@ -6461,13 +7293,13 @@ private struct WebBrowserTabView: View {
                         previewingMedia = item
                     }
                 },
-                onDownloadDirect: { item in
+                onDownloadDirect: { item, customFileName in
                     showMediaSheet = false
-                    startDirectDownload(for: item)
+                    startDirectDownload(for: item, customFileName: customFileName)
                 },
-                onDownloadHLS: { item, manualKeyURL in
+                onDownloadHLS: { item, manualKeyURL, customFileName in
                     showMediaSheet = false
-                    startHLSDownload(for: item, manualKeyURL: manualKeyURL)
+                    startHLSDownload(for: item, manualKeyURL: manualKeyURL, customFileName: customFileName)
                 }
             )
             .environmentObject(webController)
@@ -6479,11 +7311,11 @@ private struct WebBrowserTabView: View {
                 item: item,
                 onDownloadDirect: { directItem in
                     previewingMedia = nil
-                    startDirectDownload(for: directItem)
+                    startDirectDownload(for: directItem, customFileName: directItem.fileName)
                 },
                 onDownloadHLS: { hlsItem in
                     previewingMedia = nil
-                    startHLSDownload(for: hlsItem, manualKeyURL: "")
+                    startHLSDownload(for: hlsItem, manualKeyURL: "", customFileName: hlsItem.fileName)
                 }
             )
             .environmentObject(webController)
@@ -6725,25 +7557,25 @@ private struct WebBrowserTabView: View {
         webController.loadAddress(webController.addressText)
     }
 
-    private func startDirectDownload(for item: SniffedMediaItem) {
+    private func startDirectDownload(for item: SniffedMediaItem, customFileName: String) {
         selectedTab = .downloader
         Task {
             let headers = await webController.buildRequestHeaders(for: item)
             await httpManager.startDownload(
                 from: item.url,
-                customFileName: "",
+                customFileName: customFileName,
                 requestHeaders: headers
             )
         }
     }
 
-    private func startHLSDownload(for item: SniffedMediaItem, manualKeyURL: String) {
+    private func startHLSDownload(for item: SniffedMediaItem, manualKeyURL: String, customFileName: String) {
         selectedTab = .downloader
         Task {
             let headers = await webController.buildRequestHeaders(for: item)
             await hlsManager.startDownload(
                 from: item.url,
-                customFileName: "",
+                customFileName: customFileName,
                 requestHeaders: headers,
                 manualKeyURLString: manualKeyURL
             )
@@ -6756,11 +7588,11 @@ private struct SniffedMediaSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let onPreview: (SniffedMediaItem) -> Void
-    let onDownloadDirect: (SniffedMediaItem) -> Void
-    let onDownloadHLS: (SniffedMediaItem, String) -> Void
+    let onDownloadDirect: (SniffedMediaItem, String) -> Void
+    let onDownloadHLS: (SniffedMediaItem, String, String) -> Void
 
     @State private var manualAESKeyURL: String = ""
-    @State private var copiedToastMessage: String?
+    @State private var editedFileNames: [String: String] = [:]
 
     private var hasHLSItems: Bool {
         webController.detectedMedia.contains { $0.kind.isHLS }
@@ -6787,6 +7619,7 @@ private struct SniffedMediaSheet: View {
 
                 if !webController.detectedMedia.isEmpty {
                     Button {
+                        editedFileNames.removeAll()
                         webController.clearDetectedMedia()
                     } label: {
                         SwiftUI.Text("Clear")
@@ -6814,39 +7647,6 @@ private struct SniffedMediaSheet: View {
 
             ScrollView {
                 VStack(spacing: TeleGrabTheme.spaceMD) {
-                    if let copiedToastMessage {
-                        HStack(alignment: .center, spacing: TeleGrabTheme.spaceSM) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundColor(TeleGrabTheme.statusGreen)
-
-                            SwiftUI.Text(copiedToastMessage)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundColor(TeleGrabTheme.statusGreen)
-
-                            Spacer(minLength: 4)
-
-                            Button {
-                                self.copiedToastMessage = nil
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(TeleGrabTheme.textSecondary)
-                                    .padding(4)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(TeleGrabTheme.spaceMD)
-                        .background(
-                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
-                                .fill(TeleGrabTheme.statusGreenBg)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
-                                        .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
-                                )
-                        )
-                    }
-
                     if hasHLSItems {
                         VStack(alignment: .leading, spacing: TeleGrabTheme.spaceXS) {
                             SwiftUI.Text("OPTIONAL HLS AES-128 KEY OVERRIDE")
@@ -6883,18 +7683,65 @@ private struct SniffedMediaSheet: View {
                         EmptyStateCard(text: "No media URLs detected on this page yet. Start playing a video, then tap Rescan.")
                     } else {
                         ForEach(webController.detectedMedia) { item in
-                            sniffedMediaCard(item)
+                            SniffedMediaCard(
+                                item: item,
+                                editedStem: editableStemBinding(for: item),
+                                onPreview: {
+                                    onPreview(item)
+                                },
+                                onDownload: { resolvedName in
+                                    if item.kind.isHLS {
+                                        onDownloadHLS(item, manualAESKeyURL, resolvedName)
+                                    } else {
+                                        onDownloadDirect(item, resolvedName)
+                                    }
+                                }
+                            )
                         }
                     }
                 }
                 .padding(TeleGrabTheme.spaceLG)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .background(TeleGrabTheme.background.ignoresSafeArea())
         .preferredColorScheme(.dark)
     }
 
-    private func sniffedMediaCard(_ item: SniffedMediaItem) -> some View {
+    private func editableStemBinding(for item: SniffedMediaItem) -> Binding<String> {
+        Binding(
+            get: {
+                editedFileNames[item.id] ?? item.defaultEditableStem
+            },
+            set: { newValue in
+                editedFileNames[item.id] = TeleGrabFormatters.stripInvalidFileNameCharacters(newValue)
+            }
+        )
+    }
+}
+
+private struct SniffedMediaCard: View {
+    let item: SniffedMediaItem
+    @Binding var editedStem: String
+    let onPreview: () -> Void
+    let onDownload: (String) -> Void
+
+    @State private var isCopied: Bool = false
+    @State private var copyResetTask: Task<Void, Never>?
+
+    private var requiredExtension: String {
+        item.preferredDownloadExtension
+    }
+
+    private var resolvedFileName: String {
+        TeleGrabFormatters.resolvedDownloadFileName(
+            customInput: editedStem,
+            defaultFileName: item.fileName,
+            requiredExtension: requiredExtension
+        )
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: TeleGrabTheme.spaceMD) {
             HStack(spacing: TeleGrabTheme.spaceXS + 2) {
                 SwiftUI.Text(item.kind.rawValue)
@@ -6925,7 +7772,7 @@ private struct SniffedMediaSheet: View {
             }
 
             VStack(alignment: .leading, spacing: TeleGrabTheme.spaceXS) {
-                SwiftUI.Text(item.fileName)
+                SwiftUI.Text(resolvedFileName)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(TeleGrabTheme.textPrimary)
                     .lineLimit(2)
@@ -6939,18 +7786,75 @@ private struct SniffedMediaSheet: View {
             }
 
             HStack(spacing: TeleGrabTheme.spaceSM) {
-                Button {
-                    onPreview(item)
-                } label: {
-                    HStack(spacing: TeleGrabTheme.spaceXS + 2) {
+                Image(systemName: "pencil")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(TeleGrabTheme.textSecondary)
+
+                TextField(
+                    "",
+                    text: $editedStem,
+                    prompt: SwiftUI.Text(item.defaultEditableStem.isEmpty ? "File name" : item.defaultEditableStem)
+                        .foregroundColor(TeleGrabTheme.textTertiary)
+                )
+                .font(.system(size: 13, weight: .regular))
+                .foregroundColor(TeleGrabTheme.textPrimary)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .onChange(of: editedStem) { newValue in
+                    let cleaned = TeleGrabFormatters.stripInvalidFileNameCharacters(newValue)
+                    if cleaned != newValue {
+                        editedStem = cleaned
+                    }
+                }
+
+                if !editedStem.isEmpty {
+                    Button {
+                        editedStem = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(TeleGrabTheme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear filename")
+                }
+
+                SwiftUI.Text(".\(requiredExtension)")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(TeleGrabTheme.accentBlue)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: TeleGrabTheme.radiusXS, style: .continuous)
+                            .fill(TeleGrabTheme.accentBlueTint)
+                    )
+                    .fixedSize()
+            }
+            .padding(.leading, TeleGrabTheme.spaceMD)
+            .padding(.trailing, TeleGrabTheme.spaceXS + 2)
+            .frame(minHeight: 40)
+            .background(
+                RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                    .fill(TeleGrabTheme.surfaceInput)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                            .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                    )
+            )
+
+            HStack(spacing: TeleGrabTheme.spaceSM) {
+                Button(action: onPreview) {
+                    HStack(spacing: TeleGrabTheme.spaceXS) {
                         Image(systemName: "play.fill")
                             .font(.system(size: 12, weight: .semibold))
                         SwiftUI.Text("Preview")
                             .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     .foregroundColor(TeleGrabTheme.textPrimary)
-                    .frame(maxWidth: item.kind.isHLS ? nil : .infinity)
-                    .padding(.horizontal, item.kind.isHLS ? TeleGrabTheme.spaceMD : 0)
+                    .frame(maxWidth: .infinity)
                     .frame(minHeight: 38)
                     .background(
                         RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
@@ -6963,75 +7867,80 @@ private struct SniffedMediaSheet: View {
                 }
                 .buttonStyle(.plain)
 
-                if item.kind.isHLS {
-                    Button {
-                        UIPasteboard.general.string = item.url.absoluteString
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        copiedToastMessage = "Copied raw .m3u8 URL to clipboard."
-                    } label: {
-                        HStack(spacing: TeleGrabTheme.spaceXS) {
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 12, weight: .semibold))
-                            SwiftUI.Text("Copy URL")
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                        .foregroundColor(TeleGrabTheme.textSecondary)
-                        .padding(.horizontal, TeleGrabTheme.spaceMD)
-                        .frame(minHeight: 38)
-                        .background(
-                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
-                                .fill(TeleGrabTheme.surfaceElevated)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
-                                        .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
-                                )
-                        )
+                Button {
+                    copyLinkToPasteboard()
+                } label: {
+                    HStack(spacing: TeleGrabTheme.spaceXS) {
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 12, weight: .semibold))
+                        SwiftUI.Text(isCopied ? "Copied!" : "Copy Link")
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Copy raw HLS URL")
-
-                    Button {
-                        onDownloadHLS(item, manualAESKeyURL)
-                    } label: {
-                        HStack(spacing: TeleGrabTheme.spaceXS + 2) {
-                            Image(systemName: "arrow.down.to.line")
-                                .font(.system(size: 12, weight: .semibold))
-                            SwiftUI.Text("Download")
-                                .font(.system(size: 13, weight: .semibold))
-                        }
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 38)
-                        .background(
-                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
-                                .fill(TeleGrabTheme.primaryBlue)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Button {
-                        onDownloadDirect(item)
-                    } label: {
-                        HStack(spacing: TeleGrabTheme.spaceXS + 2) {
-                            Image(systemName: "arrow.down.to.line")
-                                .font(.system(size: 12, weight: .semibold))
-                            SwiftUI.Text("Download")
-                                .font(.system(size: 13, weight: .semibold))
-                        }
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 38)
-                        .background(
-                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
-                                .fill(TeleGrabTheme.primaryBlue)
-                        )
-                    }
-                    .buttonStyle(.plain)
+                    .foregroundColor(isCopied ? TeleGrabTheme.statusGreen : TeleGrabTheme.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 38)
+                    .background(
+                        RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                            .fill(isCopied ? TeleGrabTheme.statusGreenBg : TeleGrabTheme.surfaceElevated)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                    .stroke(
+                                        isCopied ? TeleGrabTheme.statusGreen.opacity(0.45) : TeleGrabTheme.borderSubtle,
+                                        lineWidth: 1
+                                    )
+                            )
+                    )
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Copy detected media URL")
+
+                Button {
+                    onDownload(resolvedFileName)
+                } label: {
+                    HStack(spacing: TeleGrabTheme.spaceXS) {
+                        Image(systemName: "arrow.down.to.line")
+                            .font(.system(size: 12, weight: .semibold))
+                        SwiftUI.Text("Download")
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 38)
+                    .background(
+                        RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                            .fill(TeleGrabTheme.primaryBlue)
+                    )
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(TeleGrabTheme.spaceLG)
         .groupedCardStyle()
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
+    }
+
+    private func copyLinkToPasteboard() {
+        UIPasteboard.general.string = item.url.absoluteString
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        copyResetTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.15)) {
+            isCopied = true
+        }
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isCopied = false
+            }
+            copyResetTask = nil
+        }
     }
 }
 
@@ -7046,6 +7955,7 @@ private struct RemoteMediaPlayerSheet: View {
     @State private var player: AVPlayer?
     @State private var isLoadingAsset: Bool = true
     @State private var copiedNotice: Bool = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -7067,18 +7977,16 @@ private struct RemoteMediaPlayerSheet: View {
                 Spacer()
 
                 HStack(spacing: TeleGrabTheme.spaceMD) {
-                    if item.kind.isHLS {
-                        Button {
-                            UIPasteboard.general.string = item.url.absoluteString
-                            copiedNotice = true
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        } label: {
-                            Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundColor(copiedNotice ? TeleGrabTheme.statusGreen : TeleGrabTheme.textSecondary)
-                        }
-                        .accessibilityLabel("Copy raw HLS URL")
+                    Button {
+                        copyLinkToPasteboard()
+                    } label: {
+                        Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundColor(copiedNotice ? TeleGrabTheme.statusGreen : TeleGrabTheme.textSecondary)
+                    }
+                    .accessibilityLabel("Copy detected media URL")
 
+                    if item.kind.isHLS {
                         Button {
                             onDownloadHLS(item)
                         } label: {
@@ -7143,6 +8051,7 @@ private struct RemoteMediaPlayerSheet: View {
             let options: [String: Any]? = headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers]
             let asset = AVURLAsset(url: item.url, options: options)
             let playerItem = AVPlayerItem(asset: asset)
+            BackgroundKeepAliveManager.shared.suspendForMediaPlayback(true)
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
             let avPlayer = AVPlayer(playerItem: playerItem)
@@ -7151,8 +8060,28 @@ private struct RemoteMediaPlayerSheet: View {
             avPlayer.play()
         }
         .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
             player?.pause()
             player = nil
+            BackgroundKeepAliveManager.shared.suspendForMediaPlayback(false)
+        }
+    }
+
+    private func copyLinkToPasteboard() {
+        UIPasteboard.general.string = item.url.absoluteString
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        copyResetTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.15)) {
+            copiedNotice = true
+        }
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.15)) {
+                copiedNotice = false
+            }
+            copyResetTask = nil
         }
     }
 }
@@ -7163,8 +8092,8 @@ struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
         ContentView()
             .environmentObject(TeleGrabManager())
-            .environmentObject(MultiThreadDownloadManager())
-            .environmentObject(HLSDownloadManager())
+            .environmentObject(MultiThreadDownloadManager.shared)
+            .environmentObject(HLSDownloadManager.shared)
             .environmentObject(WebBrowserController())
             .preferredColorScheme(.dark)
     }
