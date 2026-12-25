@@ -228,6 +228,31 @@ final class TeleGrabAppDelegate: NSObject, UIApplicationDelegate {
 
 // MARK: - App Entry Point
 
+@MainActor
+final class DownloaderDraftStore: ObservableObject {
+    @Published var urlText: String = ""
+    @Published var customFilename: String = ""
+    @Published var customAESKeyURL: String = ""
+
+    func clearAll() {
+        urlText = ""
+        customFilename = ""
+        customAESKeyURL = ""
+    }
+
+    func clearIfUnchanged(url: String, filename: String, aesKey: String) {
+        if urlText == url {
+            urlText = ""
+        }
+        if customFilename == filename {
+            customFilename = ""
+        }
+        if customAESKeyURL == aesKey {
+            customAESKeyURL = ""
+        }
+    }
+}
+
 @main
 struct TeleGrabApp: App {
     @UIApplicationDelegateAdaptor(TeleGrabAppDelegate.self) private var appDelegate
@@ -235,6 +260,7 @@ struct TeleGrabApp: App {
     @StateObject private var httpManager = MultiThreadDownloadManager.shared
     @StateObject private var hlsManager = HLSDownloadManager.shared
     @StateObject private var webController = WebBrowserController()
+    @StateObject private var downloaderDraft = DownloaderDraftStore()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -244,6 +270,7 @@ struct TeleGrabApp: App {
                 .environmentObject(httpManager)
                 .environmentObject(hlsManager)
                 .environmentObject(webController)
+                .environmentObject(downloaderDraft)
                 .preferredColorScheme(.dark)
                 .tint(TeleGrabTheme.accentBlue)
                 .onChange(of: scenePhase) { newPhase in
@@ -4549,7 +4576,10 @@ private struct TeleGrabTabBar: View {
     ) -> some View {
         let isSelected = selectedTab == tab
         return Button {
-            selectedTab = tab
+            if selectedTab != tab {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                selectedTab = tab
+            }
         } label: {
             VStack(spacing: TeleGrabTheme.spaceXS) {
                 Image(systemName: isSelected ? activeSymbol : inactiveSymbol)
@@ -4573,14 +4603,12 @@ private struct DownloaderTabView: View {
     @EnvironmentObject private var manager: TeleGrabManager
     @EnvironmentObject private var httpManager: MultiThreadDownloadManager
     @EnvironmentObject private var hlsManager: HLSDownloadManager
+    @EnvironmentObject private var draftStore: DownloaderDraftStore
 
     @Binding var selectedTab: TeleGrabTab
     @Binding var playingItem: CompletedDownload?
     @Binding var sharingItem: CompletedDownload?
 
-    @State private var urlText: String = ""
-    @State private var customFilename: String = ""
-    @State private var customAESKeyURL: String = ""
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {
@@ -4590,7 +4618,7 @@ private struct DownloaderTabView: View {
     }
 
     private var currentRoute: DownloadLinkRoute {
-        DownloadURLRouter.classify(urlText)
+        DownloadURLRouter.classify(draftStore.urlText)
     }
 
     private var isSubmitting: Bool {
@@ -4630,20 +4658,68 @@ private struct DownloaderTabView: View {
     var body: some View {
         VStack(spacing: 0) {
             topHeader
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSection) {
-                    inputCard
-                    activeSection
-                    completedSection
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if focusedField != nil {
+                        dismissKeyboard()
+                    }
                 }
-                .padding(.horizontal, TeleGrabTheme.spaceLG)
-                .padding(.top, TeleGrabTheme.spaceSM)
-                .padding(.bottom, TeleGrabTheme.spaceXL)
+
+            GeometryReader { proxy in
+                ScrollView {
+                    ZStack(alignment: .top) {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                dismissKeyboard()
+                            }
+
+                        VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSection) {
+                            inputCard
+                            activeSection
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if focusedField != nil {
+                                        dismissKeyboard()
+                                    }
+                                }
+                            completedSection
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if focusedField != nil {
+                                        dismissKeyboard()
+                                    }
+                                }
+                        }
+                        .padding(.horizontal, TeleGrabTheme.spaceLG)
+                        .padding(.top, TeleGrabTheme.spaceSM)
+                        .padding(.bottom, TeleGrabTheme.spaceXL)
+                    }
+                    .frame(minHeight: proxy.size.height, alignment: .top)
+                }
+                .scrollDismissesKeyboard(.interactively)
             }
-            .scrollDismissesKeyboard(.interactively)
         }
         .background(TeleGrabTheme.background)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Button {
+                    pasteIntoFocusedField()
+                } label: {
+                    SwiftUI.Text("Paste")
+                        .font(.system(size: 15, weight: .medium))
+                }
+
+                Spacer()
+
+                Button {
+                    dismissKeyboard()
+                } label: {
+                    SwiftUI.Text("Done")
+                        .font(.system(size: 15, weight: .semibold))
+                }
+            }
+        }
         .onAppear {
             manager.refreshCompletedFiles()
         }
@@ -4694,6 +4770,7 @@ private struct DownloaderTabView: View {
             )
         } else {
             Button {
+                dismissKeyboard()
                 selectedTab = .settings
             } label: {
                 HStack(spacing: TeleGrabTheme.spaceXS + 2) {
@@ -4722,11 +4799,11 @@ private struct DownloaderTabView: View {
 
     private var inputCard: some View {
         VStack(spacing: TeleGrabTheme.spaceMD) {
-            // URL field with embedded Paste button
+            // URL field with inline clear and embedded Paste button
             HStack(spacing: TeleGrabTheme.spaceSM) {
                 TextField(
                     "",
-                    text: $urlText,
+                    text: $draftStore.urlText,
                     prompt: SwiftUI.Text("Paste t.me/..., https://..., or .m3u8 link")
                         .foregroundColor(TeleGrabTheme.textTertiary)
                 )
@@ -4735,10 +4812,22 @@ private struct DownloaderTabView: View {
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .submitLabel(.go)
+                .submitLabel(.done)
                 .focused($focusedField, equals: .url)
                 .onSubmit {
-                    triggerDownload()
+                    dismissKeyboard()
+                }
+
+                if !draftStore.urlText.isEmpty {
+                    Button {
+                        draftStore.urlText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundColor(TeleGrabTheme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear URL")
                 }
 
                 Button {
@@ -4772,18 +4861,35 @@ private struct DownloaderTabView: View {
             )
 
             // Custom filename input
-            TextField(
-                "",
-                text: $customFilename,
-                prompt: SwiftUI.Text("Custom filename (optional)")
-                    .foregroundColor(TeleGrabTheme.textTertiary)
-            )
-            .font(.system(size: 15, weight: .regular))
-            .foregroundColor(TeleGrabTheme.textPrimary)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .submitLabel(.done)
-            .focused($focusedField, equals: .customFilename)
+            HStack(spacing: TeleGrabTheme.spaceSM) {
+                TextField(
+                    "",
+                    text: $draftStore.customFilename,
+                    prompt: SwiftUI.Text("Custom filename (optional)")
+                        .foregroundColor(TeleGrabTheme.textTertiary)
+                )
+                .font(.system(size: 15, weight: .regular))
+                .foregroundColor(TeleGrabTheme.textPrimary)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .focused($focusedField, equals: .customFilename)
+                .onSubmit {
+                    dismissKeyboard()
+                }
+
+                if !draftStore.customFilename.isEmpty {
+                    Button {
+                        draftStore.customFilename = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundColor(TeleGrabTheme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear custom filename")
+                }
+            }
             .frame(minHeight: 48)
             .padding(.horizontal, TeleGrabTheme.spaceMD)
             .background(
@@ -4800,19 +4906,36 @@ private struct DownloaderTabView: View {
 
             // Optional manual AES-128 key URL override for HLS streams
             if case .hls = currentRoute {
-                TextField(
-                    "",
-                    text: $customAESKeyURL,
-                    prompt: SwiftUI.Text("Custom AES-128 key URL (optional)")
-                        .foregroundColor(TeleGrabTheme.textTertiary)
-                )
-                .font(.system(size: 14, weight: .regular))
-                .foregroundColor(TeleGrabTheme.textPrimary)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.done)
-                .focused($focusedField, equals: .aesKeyURL)
+                HStack(spacing: TeleGrabTheme.spaceSM) {
+                    TextField(
+                        "",
+                        text: $draftStore.customAESKeyURL,
+                        prompt: SwiftUI.Text("Custom AES-128 key URL (optional)")
+                            .foregroundColor(TeleGrabTheme.textTertiary)
+                    )
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundColor(TeleGrabTheme.textPrimary)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .focused($focusedField, equals: .aesKeyURL)
+                    .onSubmit {
+                        dismissKeyboard()
+                    }
+
+                    if !draftStore.customAESKeyURL.isEmpty {
+                        Button {
+                            draftStore.customAESKeyURL = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundColor(TeleGrabTheme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear AES key URL")
+                    }
+                }
                 .frame(minHeight: 44)
                 .padding(.horizontal, TeleGrabTheme.spaceMD)
                 .background(
@@ -4860,6 +4983,7 @@ private struct DownloaderTabView: View {
                     message: errorMessage,
                     actionTitle: (manager.downloadErrorMessage != nil && !manager.authPhase.isAuthorized) ? "Open Settings" : nil,
                     onAction: {
+                        dismissKeyboard()
                         selectedTab = .settings
                     },
                     onDismiss: {
@@ -4982,22 +5106,47 @@ private struct DownloaderTabView: View {
         }
     }
 
+    private func dismissKeyboard() {
+        focusedField = nil
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
     private func pasteFromClipboard() {
         if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
-            urlText = DownloadURLRouter.cleanInput(pasted)
+            draftStore.urlText = DownloadURLRouter.cleanInput(pasted)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
     }
 
+    private func pasteIntoFocusedField() {
+        guard let pasted = UIPasteboard.general.string, !pasted.isEmpty else { return }
+        switch focusedField {
+        case .customFilename:
+            let cleaned = TeleGrabFormatters.stripInvalidFileNameCharacters(
+                pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            if !cleaned.isEmpty {
+                draftStore.customFilename = cleaned
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        case .aesKeyURL:
+            draftStore.customAESKeyURL = DownloadURLRouter.cleanInput(pasted)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        case .url, .none:
+            pasteFromClipboard()
+        }
+    }
+
     private func triggerDownload() {
-        focusedField = nil
+        dismissKeyboard()
         manager.downloadErrorMessage = nil
         httpManager.downloadErrorMessage = nil
         hlsManager.downloadErrorMessage = nil
 
-        let cleanedLink = DownloadURLRouter.cleanInput(urlText)
-        let currentName = customFilename
-        let currentAESKey = customAESKeyURL
+        let rawURLSnapshot = draftStore.urlText
+        let currentName = draftStore.customFilename
+        let currentAESKey = draftStore.customAESKeyURL
+        let cleanedLink = DownloadURLRouter.cleanInput(rawURLSnapshot)
         let route = DownloadURLRouter.classify(cleanedLink)
 
         switch route {
@@ -5005,9 +5154,7 @@ private struct DownloaderTabView: View {
             Task {
                 await manager.startDownload(fromLink: tgLink, customFileName: currentName)
                 if manager.downloadErrorMessage == nil {
-                    urlText = ""
-                    customFilename = ""
-                    customAESKeyURL = ""
+                    draftStore.clearIfUnchanged(url: rawURLSnapshot, filename: currentName, aesKey: currentAESKey)
                 }
             }
 
@@ -5019,9 +5166,7 @@ private struct DownloaderTabView: View {
                     manualKeyURLString: currentAESKey
                 )
                 if hlsManager.downloadErrorMessage == nil {
-                    urlText = ""
-                    customFilename = ""
-                    customAESKeyURL = ""
+                    draftStore.clearIfUnchanged(url: rawURLSnapshot, filename: currentName, aesKey: currentAESKey)
                 }
             }
 
@@ -5029,9 +5174,7 @@ private struct DownloaderTabView: View {
             Task {
                 await httpManager.startDownload(from: directURL, customFileName: currentName)
                 if httpManager.downloadErrorMessage == nil {
-                    urlText = ""
-                    customFilename = ""
-                    customAESKeyURL = ""
+                    draftStore.clearIfUnchanged(url: rawURLSnapshot, filename: currentName, aesKey: currentAESKey)
                 }
             }
 
@@ -6260,10 +6403,21 @@ struct SniffedMediaItem: Identifiable, Equatable {
     let fileName: String
     let mimeType: String
     let detectionSource: String
-    let pageTitle: String?
+    var mediaTitle: String?
+    var pageTitle: String?
     let referer: String?
     let userAgent: String?
     let detectedAt: Foundation.Date
+
+    var displayTitle: String? {
+        let candidates = [mediaTitle, pageTitle]
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
 
     var preferredDownloadExtension: String {
         switch kind {
@@ -6329,10 +6483,67 @@ private enum WebSnifferScripts {
   if (window.__telegrabSnifferInstalled) return;
   window.__telegrabSnifferInstalled = true;
 
-  var seen = new Set();
+  var seen = Object.create(null);
   var ignoredExtRe = /\.(ts|m4s|vtt|srt|ass|sub|jpg|jpeg|png|webp|gif|svg|ico|avif|js|mjs|css|woff|woff2|ttf|otf|json|xml|map|wasm)(\?|#|$)/i;
   var mediaExtRe = /\.(m3u8|mp4|mov|m4v|webm|mkv)(\?|#|$)/i;
   var mediaMimeRe = /(mpegurl|video\/(mp4|quicktime|webm|x-matroska|x-m4v)|^video\/)/i;
+  var titleAttrs = ['title', 'aria-label', 'alt', 'data-title', 'data-video-title', 'data-name'];
+
+  function cleanText(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    var normalized = raw.replace(/\s+/g, ' ').trim();
+    if (!normalized) return '';
+    return normalized.length > 160 ? normalized.slice(0, 160).trim() : normalized;
+  }
+
+  function readElementLabel(node) {
+    try {
+      if (!node || typeof node.getAttribute !== 'function') return '';
+      for (var i = 0; i < titleAttrs.length; i++) {
+        var val = cleanText(node.getAttribute(titleAttrs[i]));
+        if (val) return val;
+      }
+      var labelledBy = cleanText(node.getAttribute('aria-labelledby'));
+      if (labelledBy && document && typeof document.getElementById === 'function') {
+        var ids = labelledBy.split(/\s+/);
+        var parts = [];
+        for (var j = 0; j < ids.length; j++) {
+          var refEl = document.getElementById(ids[j]);
+          if (refEl && refEl.textContent) {
+            var refText = cleanText(refEl.textContent);
+            if (refText) parts.push(refText);
+          }
+        }
+        var combined = cleanText(parts.join(' '));
+        if (combined) return combined;
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  function extractMediaTitle(el) {
+    try {
+      if (!el || !el.tagName) return '';
+      var label = readElementLabel(el);
+      if (label) return label;
+      var tag = el.tagName.toLowerCase();
+      if (tag === 'source' && el.parentElement && el.parentElement.tagName && el.parentElement.tagName.toLowerCase() === 'video') {
+        var parentLabel = readElementLabel(el.parentElement);
+        if (parentLabel) return parentLabel;
+      }
+      if (typeof el.closest === 'function') {
+        var fig = el.closest('figure');
+        if (fig && typeof fig.querySelector === 'function') {
+          var cap = fig.querySelector('figcaption');
+          if (cap && cap.textContent) {
+            var capText = cleanText(cap.textContent);
+            if (capText) return capText;
+          }
+        }
+      }
+    } catch (_) {}
+    return '';
+  }
 
   function resolveURL(raw) {
     if (!raw || typeof raw !== 'string') return null;
@@ -6349,6 +6560,70 @@ private enum WebSnifferScripts {
     }
   }
 
+  function findMatchingVideoTitle(resolvedUrl) {
+    try {
+      if (!document || typeof document.querySelectorAll !== 'function') return '';
+      var videos = document.querySelectorAll('video');
+      for (var i = 0; i < videos.length; i++) {
+        var v = videos[i];
+        var candidates = [v.currentSrc, v.src];
+        if (typeof v.getAttribute === 'function') {
+          candidates.push(v.getAttribute('src'));
+          candidates.push(v.getAttribute('data-src'));
+        }
+        if (typeof v.querySelectorAll === 'function') {
+          var sources = v.querySelectorAll('source');
+          for (var j = 0; j < sources.length; j++) {
+            var s = sources[j];
+            candidates.push(s.currentSrc, s.src);
+            if (typeof s.getAttribute === 'function') {
+              candidates.push(s.getAttribute('src'));
+              candidates.push(s.getAttribute('data-src'));
+            }
+          }
+        }
+        for (var k = 0; k < candidates.length; k++) {
+          if (candidates[k] && resolveURL(candidates[k]) === resolvedUrl) {
+            var matchTitle = extractMediaTitle(v);
+            if (matchTitle) return matchTitle;
+          }
+        }
+      }
+      if (videos.length === 1) {
+        return extractMediaTitle(videos[0]);
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  function getBestPageTitle() {
+    try {
+      if (!document) return '';
+      var docTitle = cleanText(document.title);
+      if (docTitle) return docTitle;
+      if (typeof document.querySelector === 'function') {
+        var selectors = [
+          'meta[property="og:title"]',
+          'meta[name="twitter:title"]',
+          'meta[name="title"]'
+        ];
+        for (var i = 0; i < selectors.length; i++) {
+          var meta = document.querySelector(selectors[i]);
+          if (meta && typeof meta.getAttribute === 'function') {
+            var content = cleanText(meta.getAttribute('content'));
+            if (content) return content;
+          }
+        }
+        var h1 = document.querySelector('h1');
+        if (h1 && h1.textContent) {
+          var h1Text = cleanText(h1.textContent);
+          if (h1Text) return h1Text;
+        }
+      }
+    } catch (_) {}
+    return '';
+  }
+
   function isMediaURL(u) {
     if (!u) return false;
     return mediaExtRe.test(u) || /\.m3u8\b/i.test(u);
@@ -6359,14 +6634,28 @@ private enum WebSnifferScripts {
     return mediaMimeRe.test(ct.toLowerCase());
   }
 
-  function report(rawUrl, mimeType, source, forceAllow) {
+  function report(rawUrl, mimeType, source, forceAllow, explicitMediaTitle) {
     try {
       var resolved = resolveURL(rawUrl);
       if (!resolved) return;
       var ct = (typeof mimeType === 'string') ? mimeType : '';
       if (!forceAllow && !isMediaURL(resolved) && !isMediaMime(ct)) return;
-      if (seen.has(resolved)) return;
-      seen.add(resolved);
+
+      var mediaTitle = cleanText(explicitMediaTitle) || findMatchingVideoTitle(resolved);
+      var pageTitle = getBestPageTitle();
+      var prev = seen[resolved];
+      if (prev) {
+        var gainedMediaTitle = !prev.hasMediaTitle && !!mediaTitle;
+        var gainedPageTitle = !prev.hasPageTitle && !!pageTitle;
+        if (!gainedMediaTitle && !gainedPageTitle) return;
+        prev.hasMediaTitle = prev.hasMediaTitle || !!mediaTitle;
+        prev.hasPageTitle = prev.hasPageTitle || !!pageTitle;
+      } else {
+        seen[resolved] = {
+          hasMediaTitle: !!mediaTitle,
+          hasPageTitle: !!pageTitle
+        };
+      }
 
       var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.telegrabMediaSniffer;
       if (!handler || typeof handler.postMessage !== 'function') return;
@@ -6375,7 +6664,8 @@ private enum WebSnifferScripts {
         url: resolved,
         mimeType: ct,
         source: source || 'unknown',
-        pageTitle: (document && document.title) ? String(document.title) : '',
+        mediaTitle: mediaTitle,
+        pageTitle: pageTitle,
         pageURL: window.location ? String(window.location.href) : ''
       });
     } catch (_) {}
@@ -6387,16 +6677,17 @@ private enum WebSnifferScripts {
       var tag = el.tagName.toLowerCase();
       if (tag !== 'video' && tag !== 'source') return;
       var typeAttr = (typeof el.getAttribute === 'function') ? (el.getAttribute('type') || '') : '';
-      if (el.currentSrc) report(el.currentSrc, typeAttr, source || tag, true);
-      if (el.src) report(el.src, typeAttr, source || tag, true);
+      var elTitle = extractMediaTitle(el);
+      if (el.currentSrc) report(el.currentSrc, typeAttr, source || tag, true, elTitle);
+      if (el.src) report(el.src, typeAttr, source || tag, true, elTitle);
       if (typeof el.getAttribute === 'function') {
         var attrSrc = el.getAttribute('src');
-        if (attrSrc) report(attrSrc, typeAttr, source || tag, true);
+        if (attrSrc) report(attrSrc, typeAttr, source || tag, true, elTitle);
         var dataSrc = el.getAttribute('data-src');
-        if (dataSrc) report(dataSrc, typeAttr, source || tag, false);
+        if (dataSrc) report(dataSrc, typeAttr, source || tag, false, elTitle);
       }
       if (el.dataset && el.dataset.src) {
-        report(el.dataset.src, typeAttr, source || tag, false);
+        report(el.dataset.src, typeAttr, source || tag, false, elTitle);
       }
     } catch (_) {}
   }
@@ -6437,16 +6728,21 @@ private enum WebSnifferScripts {
     } catch (_) {}
   });
 
-  // 2. Hook Element.prototype.setAttribute for dynamic video/source src assignments
+  // 2. Hook Element.prototype.setAttribute for dynamic video/source src and title assignments
   try {
     var origSetAttribute = Element.prototype.setAttribute;
     Element.prototype.setAttribute = function(name, value) {
       var res = origSetAttribute.apply(this, arguments);
       try {
-        if (this && this.tagName && typeof name === 'string' && name.toLowerCase() === 'src') {
+        if (this && this.tagName && typeof name === 'string') {
+          var attr = name.toLowerCase();
           var tag = this.tagName.toLowerCase();
           if (tag === 'video' || tag === 'source') {
-            report(String(value || ''), this.getAttribute('type') || '', tag, true);
+            if (attr === 'src') {
+              report(String(value || ''), this.getAttribute('type') || '', tag, true, extractMediaTitle(this));
+            } else if (attr === 'title' || attr === 'aria-label' || attr === 'alt' || attr === 'data-title') {
+              inspectMediaElement(this, tag);
+            }
           }
         }
       } catch (_) {}
@@ -6547,7 +6843,7 @@ private enum WebSnifferScripts {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['src', 'data-src']
+        attributeFilter: ['src', 'data-src', 'title', 'aria-label', 'alt', 'data-title']
       });
       scanDOM();
       scanPerformanceEntries();
@@ -6834,6 +7130,7 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.pageTitle = self.webView.title ?? ""
+                    self.backfillMissingPageTitleIfNeeded(self.pageTitle)
                 }
             }
         ]
@@ -6952,20 +7249,62 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
 
     // MARK: - Media Recording
 
+    private static let genericMediaTitleLabels: Set<String> = [
+        "video", "video player", "player", "media", "html5 video", "play", "audio"
+    ]
+
+    private func cleanDisplayTitle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let collapsed = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return nil }
+        return String(collapsed.prefix(140)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func meaningfulMediaTitle(_ raw: String?) -> String? {
+        guard let cleaned = cleanDisplayTitle(raw) else { return nil }
+        if Self.genericMediaTitleLabels.contains(cleaned.lowercased()) {
+            return nil
+        }
+        return cleaned
+    }
+
+    private func backfillMissingPageTitleIfNeeded(_ rawTitle: String) {
+        guard let cleaned = cleanDisplayTitle(rawTitle) else { return }
+        for idx in detectedMedia.indices where detectedMedia[idx].pageTitle == nil {
+            detectedMedia[idx].pageTitle = cleaned
+        }
+    }
+
     private func recordMedia(
         url: URL,
         mimeType: String,
         source: String,
         pageURL: String?,
         suggestedName: String? = nil,
+        mediaTitle: String? = nil,
         pageTitle: String? = nil
     ) {
         guard let kind = SniffedMediaKind.detect(url: url, mimeType: mimeType, sourceHint: source) else {
             return
         }
 
+        let displayMediaTitle = meaningfulMediaTitle(mediaTitle)
+        let displayPageTitle = cleanDisplayTitle(pageTitle)
+
         let normalizedID = url.absoluteString
-        guard !seenMediaIDs.contains(normalizedID) else { return }
+        if seenMediaIDs.contains(normalizedID) {
+            if let index = detectedMedia.firstIndex(where: { $0.id == normalizedID }) {
+                if detectedMedia[index].mediaTitle == nil, let displayMediaTitle {
+                    detectedMedia[index].mediaTitle = displayMediaTitle
+                }
+                if detectedMedia[index].pageTitle == nil, let displayPageTitle {
+                    detectedMedia[index].pageTitle = displayPageTitle
+                }
+            }
+            return
+        }
         seenMediaIDs.insert(normalizedID)
 
         let requiredExt: String = {
@@ -7003,16 +7342,22 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
             .map { TeleGrabFormatters.sanitizeFileName($0) } ?? ""
         let rawLeaf = url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
         let cleanLeaf = (rawLeaf == "/") ? "" : TeleGrabFormatters.sanitizeFileName(rawLeaf)
-        let rawPageTitle = pageTitle.map { TeleGrabFormatters.sanitizeFileName($0) } ?? ""
-        let cappedPageTitle = String(rawPageTitle.prefix(80)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedMediaTitle = displayMediaTitle.map {
+            String(TeleGrabFormatters.sanitizeFileName($0).prefix(80)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } ?? ""
+        let sanitizedPageTitle = displayPageTitle.map {
+            String(TeleGrabFormatters.sanitizeFileName($0).prefix(80)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } ?? ""
 
         let chosenDefault: String
         if !cleanSuggested.isEmpty && isMeaningful(cleanSuggested) {
             chosenDefault = cleanSuggested
         } else if !cleanLeaf.isEmpty && isMeaningful(cleanLeaf) {
             chosenDefault = cleanLeaf
-        } else if !cappedPageTitle.isEmpty {
-            chosenDefault = cappedPageTitle
+        } else if !sanitizedMediaTitle.isEmpty {
+            chosenDefault = sanitizedMediaTitle
+        } else if !sanitizedPageTitle.isEmpty {
+            chosenDefault = sanitizedPageTitle
         } else if !cleanLeaf.isEmpty {
             chosenDefault = cleanLeaf
         } else {
@@ -7032,7 +7377,8 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
             fileName: displayName,
             mimeType: mimeType,
             detectionSource: source,
-            pageTitle: cappedPageTitle.isEmpty ? nil : cappedPageTitle,
+            mediaTitle: displayMediaTitle,
+            pageTitle: displayPageTitle,
             referer: pageURL ?? currentPageURL ?? initiatingPageURL,
             userAgent: userAgent,
             detectedAt: Foundation.Date()
@@ -7067,14 +7413,20 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
         let mimeType = (body["mimeType"] as? String) ?? ""
         let source = (body["source"] as? String) ?? "unknown"
         let pageURL = (body["pageURL"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let msgMediaTitle = (body["mediaTitle"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let msgPageTitle = (body["pageTitle"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let controllerPageTitle = self.pageTitle.isEmpty ? nil : self.pageTitle
+        let resolvedPageTitle = message.frameInfo.isMainFrame
+            ? (msgPageTitle ?? controllerPageTitle)
+            : (controllerPageTitle ?? msgPageTitle)
 
         recordMedia(
             url: url,
             mimeType: mimeType,
             source: source,
             pageURL: pageURL,
-            pageTitle: msgPageTitle ?? (self.pageTitle.isEmpty ? nil : self.pageTitle)
+            mediaTitle: msgMediaTitle,
+            pageTitle: resolvedPageTitle
         )
     }
 
@@ -7125,6 +7477,7 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
         canGoBack = webView.canGoBack
         canGoForward = webView.canGoForward
         pageTitle = webView.title ?? ""
+        backfillMissingPageTitleIfNeeded(pageTitle)
         if let url = webView.url, url.absoluteString != "about:blank" {
             currentPageURL = url.absoluteString
             addressText = url.absoluteString
@@ -7772,11 +8125,30 @@ private struct SniffedMediaCard: View {
             }
 
             VStack(alignment: .leading, spacing: TeleGrabTheme.spaceXS) {
-                SwiftUI.Text(resolvedFileName)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(TeleGrabTheme.textPrimary)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
+                if let videoTitle = item.displayTitle {
+                    SwiftUI.Text(videoTitle)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(TeleGrabTheme.textPrimary)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(TeleGrabTheme.accentBlue)
+                        SwiftUI.Text(resolvedFileName)
+                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .foregroundColor(TeleGrabTheme.accentBlue)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                } else {
+                    SwiftUI.Text(resolvedFileName)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(TeleGrabTheme.textPrimary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
 
                 SwiftUI.Text(item.url.absoluteString)
                     .font(.system(size: 12, weight: .regular, design: .monospaced))
@@ -7968,7 +8340,7 @@ private struct RemoteMediaPlayerSheet: View {
 
                 Spacer()
 
-                SwiftUI.Text(item.fileName)
+                SwiftUI.Text(item.displayTitle ?? item.fileName)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(TeleGrabTheme.textPrimary)
                     .lineLimit(1)
@@ -8095,6 +8467,7 @@ struct ContentView_Previews: PreviewProvider {
             .environmentObject(MultiThreadDownloadManager.shared)
             .environmentObject(HLSDownloadManager.shared)
             .environmentObject(WebBrowserController())
+            .environmentObject(DownloaderDraftStore())
             .preferredColorScheme(.dark)
     }
 }
