@@ -33,7 +33,11 @@ jobs:
           xcodebuild -resolvePackageDependencies \
             -project TeleGrab.xcodeproj \
             -scheme TeleGrab
-
+      - name: Resize AppIcon to 1024x1024 PNG
+        run: |
+          if [ -f "Assets.xcassets/AppIcon.appiconset/icon.png" ]; then
+            sips -s format png -z 1024 1024 "Assets.xcassets/AppIcon.appiconset/icon.png" --out "Assets.xcassets/AppIcon.appiconset/icon.png"
+          fi
       - name: Build unsigned iOS Release app
         run: |
           xcodebuild build \
