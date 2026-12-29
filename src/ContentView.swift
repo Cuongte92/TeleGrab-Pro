@@ -1432,6 +1432,12 @@ final class TeleGrabManager: ObservableObject {
 
     // MARK: - Files & Storage Management
 
+    private static let reservedDocumentEntries: Set<String> = [
+        "tdlib",
+        WebHistoryStore.historyFileName,
+        WebUserscriptManager.directoryName
+    ]
+
     func refreshCompletedFiles() {
         let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
         guard let items = try? FileManager.default.contentsOfDirectory(
@@ -1448,7 +1454,7 @@ final class TeleGrabManager: ObservableObject {
         var totalBytes: Int64 = 0
 
         for url in items {
-            if url.lastPathComponent == "tdlib" {
+            if Self.reservedDocumentEntries.contains(url.lastPathComponent) {
                 continue
             }
             guard let values = try? url.resourceValues(forKeys: Set(keys)),
@@ -1493,7 +1499,7 @@ final class TeleGrabManager: ObservableObject {
             return
         }
 
-        for url in items where url.lastPathComponent != "tdlib" {
+        for url in items where !Self.reservedDocumentEntries.contains(url.lastPathComponent) {
             try? FileManager.default.removeItem(at: url)
         }
 
@@ -5965,6 +5971,7 @@ private struct SettingsTabView: View {
                     colabServerSection
                     hlsDownloadsSection
                     webBrowserSection
+                    userscriptsSection
                     storageSection
                 }
                 .padding(.horizontal, TeleGrabTheme.spaceLG)
@@ -5978,6 +5985,7 @@ private struct SettingsTabView: View {
             syncStoredCredentialsToInputs()
             colabURLInput = remoteService.colabServerURL
             manager.refreshCompletedFiles()
+            webController.reloadUserscripts(reloadCurrentPage: false)
         }
         .onChange(of: focusedField) { newField in
             if newField != .colabServerURL {
@@ -6007,7 +6015,7 @@ private struct SettingsTabView: View {
                 manager.clearAllDownloads()
             }
         } message: {
-            SwiftUI.Text("This deletes all downloaded media files in the Documents folder while preserving your Telegram session.")
+            SwiftUI.Text("This deletes all downloaded media files in the Documents folder while preserving your Telegram session, browsing history, and userscripts.")
         }
     }
 
@@ -6651,6 +6659,22 @@ private struct SettingsTabView: View {
         }
     }
 
+    private var userscriptsSection: some View {
+        UserscriptsSettingsSection(
+            userscriptManager: webController.userscriptManager,
+            onReload: {
+                webController.reloadUserscripts(reloadCurrentPage: true)
+            },
+            onToggle: { fileName, isEnabled in
+                webController.setUserscriptEnabled(
+                    fileName: fileName,
+                    enabled: isEnabled,
+                    reloadIfLoaded: true
+                )
+            }
+        )
+    }
+
     private var storageSection: some View {
         VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSM) {
             settingsSectionHeading("STORAGE")
@@ -6727,6 +6751,194 @@ private struct SettingsTabView: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             credentialsSavedFeedback = false
+        }
+    }
+}
+
+private struct UserscriptsSettingsSection: View {
+    @ObservedObject var userscriptManager: WebUserscriptManager
+    let onReload: () -> Void
+    let onToggle: (String, Bool) -> Void
+
+    @State private var didJustReload: Bool = false
+    @State private var reloadFeedbackTask: Task<Void, Never>?
+
+    private var countLabel: String {
+        if userscriptManager.scripts.isEmpty {
+            return "0 scripts"
+        }
+        return "\(userscriptManager.enabledCount)/\(userscriptManager.scripts.count) active"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSM) {
+            HStack {
+                SwiftUI.Text("USERSCRIPTS")
+                    .font(.system(size: 12, weight: .medium))
+                    .tracking(0.6)
+                    .foregroundColor(TeleGrabTheme.textSecondary)
+
+                Spacer()
+
+                SwiftUI.Text(countLabel)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(TeleGrabTheme.textTertiary)
+            }
+            .padding(.horizontal, TeleGrabTheme.spaceXS)
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: TeleGrabTheme.spaceSM) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(TeleGrabTheme.accentBlue)
+                        .frame(width: 24)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        SwiftUI.Text("Userscripts")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(TeleGrabTheme.textPrimary)
+
+                        SwiftUI.Text("Files › TeleGrab Pro › Userscripts")
+                            .font(.system(size: 11, weight: .regular, design: .monospaced))
+                            .foregroundColor(TeleGrabTheme.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer(minLength: TeleGrabTheme.spaceXS)
+
+                    Button {
+                        reloadTapped()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: didJustReload ? "checkmark" : "arrow.clockwise")
+                                .font(.system(size: 11, weight: .semibold))
+                            SwiftUI.Text(didJustReload ? "Reloaded" : "Reload Scripts")
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(didJustReload ? TeleGrabTheme.statusGreen : TeleGrabTheme.accentBlue)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 32)
+                        .background(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusXS, style: .continuous)
+                                .fill(didJustReload ? TeleGrabTheme.statusGreenBg : TeleGrabTheme.accentBlueTint)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusXS, style: .continuous)
+                                        .stroke(
+                                            (didJustReload ? TeleGrabTheme.statusGreen : TeleGrabTheme.accentBlue).opacity(0.45),
+                                            lineWidth: 1
+                                        )
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Reload userscripts from Files")
+                }
+                .padding(.horizontal, TeleGrabTheme.spaceLG)
+                .padding(.vertical, TeleGrabTheme.spaceMD)
+
+                divider
+
+                if userscriptManager.scripts.isEmpty {
+                    SwiftUI.Text("Add .js or .user.js files into Documents/Userscripts via the iOS Files app, then tap Reload Scripts.")
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundColor(TeleGrabTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, TeleGrabTheme.spaceLG)
+                        .padding(.vertical, TeleGrabTheme.spaceMD)
+                } else {
+                    ForEach(Array(userscriptManager.scripts.enumerated()), id: \.element.id) { index, script in
+                        scriptRow(script)
+                        if index < userscriptManager.scripts.count - 1 {
+                            divider
+                        }
+                    }
+                }
+            }
+            .groupedCardStyle()
+        }
+        .onDisappear {
+            reloadFeedbackTask?.cancel()
+            reloadFeedbackTask = nil
+        }
+    }
+
+    private func scriptRow(_ script: WebUserscript) -> some View {
+        HStack(alignment: .center, spacing: TeleGrabTheme.spaceMD) {
+            VStack(alignment: .leading, spacing: TeleGrabTheme.spaceXS) {
+                HStack(spacing: TeleGrabTheme.spaceXS + 2) {
+                    SwiftUI.Text(script.name)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(script.isEnabled ? TeleGrabTheme.textPrimary : TeleGrabTheme.textSecondary)
+                        .lineLimit(1)
+
+                    SwiftUI.Text(script.runAt.badgeLabel)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(script.runAt == .documentStart ? TeleGrabTheme.statusAmber : TeleGrabTheme.textSecondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(script.runAt == .documentStart ? TeleGrabTheme.statusAmberBg : TeleGrabTheme.surfaceElevated)
+                        )
+                        .fixedSize()
+                }
+
+                SwiftUI.Text(script.fileName)
+                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .foregroundColor(TeleGrabTheme.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                SwiftUI.Text("Match: \(script.matchSummary)")
+                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .foregroundColor(TeleGrabTheme.textSecondary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: TeleGrabTheme.spaceXS)
+
+            Toggle(
+                isOn: Binding(
+                    get: { script.isEnabled },
+                    set: { newValue in
+                        onToggle(script.fileName, newValue)
+                    }
+                )
+            ) {
+                EmptyView()
+            }
+            .labelsHidden()
+            .tint(TeleGrabTheme.primaryBlue)
+            .accessibilityLabel("Enable \(script.name)")
+        }
+        .padding(.horizontal, TeleGrabTheme.spaceLG)
+        .padding(.vertical, TeleGrabTheme.spaceMD)
+    }
+
+    private var divider: some View {
+        Rectangle()
+            .fill(TeleGrabTheme.borderSubtle)
+            .frame(height: 1)
+    }
+
+    private func reloadTapped() {
+        onReload()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        reloadFeedbackTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.15)) {
+            didJustReload = true
+        }
+        reloadFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.15)) {
+                didJustReload = false
+            }
+            reloadFeedbackTask = nil
         }
     }
 }
@@ -7681,6 +7893,8 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
     @Published var isAdBlockEnabled: Bool
 
     let webView: WKWebView
+    let historyStore = WebHistoryStore()
+    let userscriptManager = WebUserscriptManager()
 
     private var kvoObservations: [NSKeyValueObservation] = []
     private var initiatingPageURL: String?
@@ -7722,8 +7936,55 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
         wv.navigationDelegate = self
         wv.uiDelegate = self
         setupObservers()
+        userscriptManager.ensureDirectoryExists()
+        _ = userscriptManager.reloadScripts()
+        syncUserScripts()
         if isAdBlockEnabled {
             compileAndSyncAdBlockRuleList(reloadAfter: false)
+        }
+    }
+
+    private func makeSnifferUserScript() -> WKUserScript {
+        WKUserScript(
+            source: WebSnifferScripts.snifferSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+    }
+
+    func syncUserScripts() {
+        let controller = webView.configuration.userContentController
+        // WKUserContentController has no per-script removal API, so always re-add the Web Sniffer first.
+        // Script message handlers and content rule lists (AdBlock) remain untouched.
+        controller.removeAllUserScripts()
+        controller.addUserScript(makeSnifferUserScript())
+        for script in userscriptManager.enabledScripts {
+            controller.addUserScript(userscriptManager.makeWKUserScript(for: script))
+        }
+    }
+
+    func prepareUserscriptsOnWebTabStart() {
+        userscriptManager.ensureDirectoryExists()
+        if userscriptManager.reloadScripts() {
+            syncUserScripts()
+        }
+    }
+
+    func reloadUserscripts(reloadCurrentPage: Bool) {
+        userscriptManager.ensureDirectoryExists()
+        _ = userscriptManager.reloadScripts()
+        syncUserScripts()
+        if reloadCurrentPage && hasLoadedPage {
+            webView.reload()
+        }
+    }
+
+    func setUserscriptEnabled(fileName: String, enabled: Bool, reloadIfLoaded: Bool = true) {
+        let changed = userscriptManager.setEnabled(enabled, forFileName: fileName)
+        guard changed else { return }
+        syncUserScripts()
+        if reloadIfLoaded && hasLoadedPage {
+            webView.reload()
         }
     }
 
@@ -7824,6 +8085,11 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
                     guard let self else { return }
                     self.pageTitle = self.webView.title ?? ""
                     self.backfillMissingPageTitleIfNeeded(self.pageTitle)
+                    if let urlString = self.webView.url?.absoluteString,
+                       urlString != "about:blank",
+                       !self.pageTitle.isEmpty {
+                        self.historyStore.updateLatestTitleIfMatching(url: urlString, title: self.pageTitle)
+                    }
                 }
             }
         ]
@@ -8174,6 +8440,7 @@ final class WebBrowserController: NSObject, ObservableObject, WKNavigationDelega
         if let url = webView.url, url.absoluteString != "about:blank" {
             currentPageURL = url.absoluteString
             addressText = url.absoluteString
+            historyStore.recordVisit(title: pageTitle, url: url.absoluteString)
         }
         rescanPageMedia()
     }
@@ -8278,6 +8545,7 @@ private struct WebBrowserTabView: View {
     @Binding var showColabQueue: Bool
 
     @State private var showMediaSheet: Bool = false
+    @State private var showHistorySheet: Bool = false
     @State private var previewingMedia: SniffedMediaItem?
     @State private var colabAlertTitle: String = ""
     @State private var colabAlertMessage: String?
@@ -8331,6 +8599,9 @@ private struct WebBrowserTabView: View {
             .animation(.easeOut(duration: 0.2), value: webController.detectedMedia.count)
         }
         .background(TeleGrabTheme.background)
+        .onAppear {
+            webController.prepareUserscriptsOnWebTabStart()
+        }
         .onChange(of: webController.shouldOpenMediaSheet) { shouldOpen in
             if shouldOpen {
                 showMediaSheet = true
@@ -8391,6 +8662,12 @@ private struct WebBrowserTabView: View {
             .environmentObject(remoteService)
             .environmentObject(draftStore)
         }
+        .sheet(isPresented: $showHistorySheet) {
+            WebHistorySheet(historyStore: webController.historyStore) { selectedURL in
+                isAddressFocused = false
+                webController.loadAddress(selectedURL)
+            }
+        }
         .fullScreenCover(item: $previewingMedia) { item in
             RemoteMediaPlayerSheet(
                 item: item,
@@ -8409,7 +8686,7 @@ private struct WebBrowserTabView: View {
     }
 
     private var browserTopBar: some View {
-        HStack(spacing: TeleGrabTheme.spaceSM) {
+        HStack(spacing: TeleGrabTheme.spaceXS + 2) {
             browserNavButton(symbol: "chevron.left", isEnabled: webController.canGoBack, label: "Back") {
                 webController.goBack()
             }
@@ -8481,12 +8758,36 @@ private struct WebBrowserTabView: View {
                     )
             )
 
+            historyButton
             adBlockToggleButton
         }
         .padding(.horizontal, TeleGrabTheme.spaceMD)
         .padding(.top, TeleGrabTheme.spaceMD)
         .padding(.bottom, TeleGrabTheme.spaceSM)
         .background(TeleGrabTheme.background)
+    }
+
+    private var historyButton: some View {
+        Button {
+            isAddressFocused = false
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            showHistorySheet = true
+        } label: {
+            Image(systemName: "clock")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(TeleGrabTheme.textSecondary)
+                .frame(width: 34, height: 40)
+                .background(
+                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                        .fill(TeleGrabTheme.surfaceCard)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Browsing history")
     }
 
     private var adBlockToggleButton: some View {
@@ -8499,7 +8800,7 @@ private struct WebBrowserTabView: View {
             Image(systemName: webAdBlockEnabled ? "shield.fill" : "shield.slash")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(webAdBlockEnabled ? TeleGrabTheme.accentBlue : TeleGrabTheme.textSecondary)
-                .frame(width: 36, height: 40)
+                .frame(width: 34, height: 40)
                 .background(
                     RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
                         .fill(webAdBlockEnabled ? TeleGrabTheme.accentBlueTint : TeleGrabTheme.surfaceCard)
@@ -8526,7 +8827,7 @@ private struct WebBrowserTabView: View {
             Image(systemName: symbol)
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(isEnabled ? TeleGrabTheme.textPrimary : TeleGrabTheme.textTertiary)
-                .frame(width: 34, height: 40)
+                .frame(width: 32, height: 40)
                 .background(
                     RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
                         .fill(TeleGrabTheme.surfaceCard)
