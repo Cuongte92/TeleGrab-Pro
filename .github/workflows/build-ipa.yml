@@ -12,6 +12,8 @@ on:
 jobs:
   build-ipa:
     runs-on: macos-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -40,6 +42,8 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
+            MARKETING_VERSION="1.0.${{ github.run_number }}" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
@@ -64,3 +68,22 @@ jobs:
           name: TeleGrab-Pro-unsigned
           path: TeleGrab-Pro-unsigned.ipa
           if-no-files-found: error
+
+      - name: Create Release and Upload IPA
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: TeleGrab Pro v1.0.${{ github.run_number }}
+          files: TeleGrab-Pro-unsigned.ipa
+          generate_release_notes: true
+
+      - name: Trigger update in my-repo
+        if: github.event_name != 'pull_request' && env.HAS_DISPATCH_TOKEN == 'true'
+        env:
+          HAS_DISPATCH_TOKEN: ${{ secrets.REPO_DISPATCH_TOKEN != '' }}
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.REPO_DISPATCH_TOKEN }}
+          repository: Cuongte92/my-repo
+          event-type: update-apps
