@@ -228,11 +228,19 @@ final class TeleGrabAppDelegate: NSObject, UIApplicationDelegate {
 
 // MARK: - App Entry Point
 
+struct CapturedColabMetadata: Equatable {
+    let urlString: String
+    let filename: String?
+    let referer: String?
+    let userAgent: String?
+}
+
 @MainActor
 final class DownloaderDraftStore: ObservableObject {
     @Published var urlText: String = ""
     @Published var customFilename: String = ""
     @Published var customAESKeyURL: String = ""
+    @Published var capturedMetadataByURL: [String: CapturedColabMetadata] = [:]
 
     func clearAll() {
         urlText = ""
@@ -251,6 +259,38 @@ final class DownloaderDraftStore: ObservableObject {
             customAESKeyURL = ""
         }
     }
+
+    func rememberCapturedMetadata(url: String, filename: String?, referer: String?, userAgent: String?) {
+        let key = DownloadURLRouter.cleanInput(url)
+        guard !key.isEmpty else { return }
+
+        let cleanOptional: (String?) -> String? = { value in
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }
+
+        let entry = CapturedColabMetadata(
+            urlString: key,
+            filename: cleanOptional(filename),
+            referer: cleanOptional(referer),
+            userAgent: cleanOptional(userAgent)
+        )
+        capturedMetadataByURL[key] = entry
+        if capturedMetadataByURL.count > 100 {
+            let overflowKeys = Array(capturedMetadataByURL.keys).prefix(capturedMetadataByURL.count - 100)
+            for overflowKey in overflowKeys {
+                capturedMetadataByURL.removeValue(forKey: overflowKey)
+            }
+        }
+    }
+
+    func capturedMetadata(for rawURL: String) -> CapturedColabMetadata? {
+        let key = DownloadURLRouter.cleanInput(rawURL)
+        guard !key.isEmpty else { return nil }
+        return capturedMetadataByURL[key]
+    }
 }
 
 @main
@@ -261,6 +301,7 @@ struct TeleGrabApp: App {
     @StateObject private var hlsManager = HLSDownloadManager.shared
     @StateObject private var webController = WebBrowserController()
     @StateObject private var downloaderDraft = DownloaderDraftStore()
+    @StateObject private var remoteService = RemoteServerService.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -271,6 +312,7 @@ struct TeleGrabApp: App {
                 .environmentObject(hlsManager)
                 .environmentObject(webController)
                 .environmentObject(downloaderDraft)
+                .environmentObject(remoteService)
                 .preferredColorScheme(.dark)
                 .tint(TeleGrabTheme.accentBlue)
                 .onChange(of: scenePhase) { newPhase in
@@ -4470,11 +4512,13 @@ struct ContentView: View {
     @EnvironmentObject private var httpManager: MultiThreadDownloadManager
     @EnvironmentObject private var hlsManager: HLSDownloadManager
     @EnvironmentObject private var webController: WebBrowserController
+    @EnvironmentObject private var remoteService: RemoteServerService
 
     @State private var selectedTab: TeleGrabTab = .downloader
     @State private var hasVisitedWebTab: Bool = false
     @State private var playingItem: CompletedDownload?
     @State private var sharingItem: CompletedDownload?
+    @State private var showColabQueue: Bool = false
 
     var body: some View {
         ZStack {
@@ -4483,7 +4527,7 @@ struct ContentView: View {
 
             ZStack {
                 if hasVisitedWebTab {
-                    WebBrowserTabView(selectedTab: $selectedTab)
+                    WebBrowserTabView(selectedTab: $selectedTab, showColabQueue: $showColabQueue)
                         .opacity(selectedTab == .web ? 1 : 0)
                         .allowsHitTesting(selectedTab == .web)
                         .accessibilityHidden(selectedTab != .web)
@@ -4493,10 +4537,11 @@ struct ContentView: View {
                     DownloaderTabView(
                         selectedTab: $selectedTab,
                         playingItem: $playingItem,
-                        sharingItem: $sharingItem
+                        sharingItem: $sharingItem,
+                        showColabQueue: $showColabQueue
                     )
                 } else if selectedTab == .settings {
-                    SettingsTabView()
+                    SettingsTabView(showColabQueue: $showColabQueue)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -4528,6 +4573,10 @@ struct ContentView: View {
         }
         .sheet(item: $sharingItem) { item in
             ShareSheet(items: [item.url])
+        }
+        .sheet(isPresented: $showColabQueue) {
+            ColabQueueSheet()
+                .environmentObject(remoteService)
         }
     }
 }
@@ -4604,12 +4653,20 @@ private struct DownloaderTabView: View {
     @EnvironmentObject private var httpManager: MultiThreadDownloadManager
     @EnvironmentObject private var hlsManager: HLSDownloadManager
     @EnvironmentObject private var draftStore: DownloaderDraftStore
+    @EnvironmentObject private var webController: WebBrowserController
+    @EnvironmentObject private var remoteService: RemoteServerService
 
     @Binding var selectedTab: TeleGrabTab
     @Binding var playingItem: CompletedDownload?
     @Binding var sharingItem: CompletedDownload?
+    @Binding var showColabQueue: Bool
 
     @FocusState private var focusedField: Field?
+    @State private var isSendingToColab: Bool = false
+    @State private var colabAlertTitle: String = ""
+    @State private var colabAlertMessage: String?
+    @State private var colabAlertShowsSettingsAction: Bool = false
+    @State private var colabSuccessMessage: String?
 
     private enum Field: Hashable {
         case url
@@ -4653,6 +4710,11 @@ private struct DownloaderTabView: View {
 
     private var activeErrorMessage: String? {
         manager.downloadErrorMessage ?? httpManager.downloadErrorMessage ?? hlsManager.downloadErrorMessage
+    }
+
+    private var matchedCapturedMetadata: CapturedColabMetadata? {
+        guard let targetURL = resolveColabTargetURL(draftStore.urlText) else { return nil }
+        return resolveCapturedMetadata(for: targetURL)
     }
 
     var body: some View {
@@ -4723,6 +4785,34 @@ private struct DownloaderTabView: View {
         .onAppear {
             manager.refreshCompletedFiles()
         }
+        .alert(
+            colabAlertTitle.isEmpty ? "Colab Server" : colabAlertTitle,
+            isPresented: Binding(
+                get: { colabAlertMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        colabAlertMessage = nil
+                    }
+                }
+            )
+        ) {
+            if colabAlertShowsSettingsAction {
+                Button("Open Settings") {
+                    colabAlertMessage = nil
+                    dismissKeyboard()
+                    selectedTab = .settings
+                }
+                Button("Cancel", role: .cancel) {
+                    colabAlertMessage = nil
+                }
+            } else {
+                Button("OK", role: .cancel) {
+                    colabAlertMessage = nil
+                }
+            }
+        } message: {
+            SwiftUI.Text(colabAlertMessage ?? "")
+        }
     }
 
     private var topHeader: some View {
@@ -4733,6 +4823,30 @@ private struct DownloaderTabView: View {
                 .foregroundColor(TeleGrabTheme.textPrimary)
 
             Spacer(minLength: TeleGrabTheme.spaceSM)
+
+            Button {
+                dismissKeyboard()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                showColabQueue = true
+            } label: {
+                Image(systemName: "server.rack")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(remoteService.hasConfiguredServer ? TeleGrabTheme.accentBlue : TeleGrabTheme.textSecondary)
+                    .frame(width: 36, height: 36)
+                    .background(
+                        Circle()
+                            .fill(remoteService.hasConfiguredServer ? TeleGrabTheme.accentBlueTint : TeleGrabTheme.surfaceCard)
+                            .overlay(
+                                Circle()
+                                    .stroke(
+                                        remoteService.hasConfiguredServer ? TeleGrabTheme.accentBlue.opacity(0.45) : TeleGrabTheme.borderSubtle,
+                                        lineWidth: 1
+                                    )
+                            )
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open Colab Queue")
 
             connectionStatusBadge
         }
@@ -4951,32 +5065,74 @@ private struct DownloaderTabView: View {
                 )
             }
 
-            // Primary CTA
-            Button {
-                triggerDownload()
-            } label: {
-                HStack(spacing: TeleGrabTheme.spaceSM) {
-                    if isSubmitting {
-                        ProgressView()
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "arrow.down.to.line")
-                            .font(.system(size: 17, weight: .semibold))
+            colabOptionsSection
+
+            // Primary local Download & secondary Send to Colab CTAs
+            HStack(spacing: TeleGrabTheme.spaceSM) {
+                Button {
+                    triggerDownload()
+                } label: {
+                    HStack(spacing: TeleGrabTheme.spaceXS + 2) {
+                        if isSubmitting {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.9)
+                        } else {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 15, weight: .semibold))
+                        }
+                        SwiftUI.Text(ctaButtonTitle)
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
-                    SwiftUI.Text(ctaButtonTitle)
-                        .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, TeleGrabTheme.spaceSM)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 48)
+                    .background(
+                        RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                            .fill(TeleGrabTheme.primaryBlue)
+                    )
                 }
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 48)
-                .background(
-                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
-                        .fill(TeleGrabTheme.primaryBlue)
-                )
+                .buttonStyle(.plain)
+                .disabled(isSubmitting)
+                .opacity(isSubmitting ? 0.8 : 1.0)
+
+                Button {
+                    triggerSendToColab()
+                } label: {
+                    HStack(spacing: TeleGrabTheme.spaceXS + 2) {
+                        if isSendingToColab {
+                            ProgressView()
+                                .tint(TeleGrabTheme.accentBlue)
+                                .scaleEffect(0.9)
+                        } else {
+                            Image(systemName: "icloud.and.arrow.up")
+                                .font(.system(size: 15, weight: .semibold))
+                        }
+                        SwiftUI.Text(isSendingToColab ? "Sending..." : "Send to Colab")
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .foregroundColor(TeleGrabTheme.accentBlue)
+                    .padding(.horizontal, TeleGrabTheme.spaceSM)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 48)
+                    .background(
+                        RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                            .fill(TeleGrabTheme.accentBlueTint)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                    .stroke(TeleGrabTheme.accentBlue.opacity(0.45), lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isSendingToColab)
+                .opacity(isSendingToColab ? 0.8 : 1.0)
             }
-            .buttonStyle(.plain)
-            .disabled(isSubmitting)
-            .opacity(isSubmitting ? 0.8 : 1.0)
 
             if let errorMessage = activeErrorMessage {
                 InlineBannerView(
@@ -4993,6 +5149,10 @@ private struct DownloaderTabView: View {
                     }
                 )
             }
+
+            if let successMessage = colabSuccessMessage {
+                colabSuccessBanner(message: successMessage)
+            }
         }
         .padding(TeleGrabTheme.spaceLG)
         .background(
@@ -5000,6 +5160,182 @@ private struct DownloaderTabView: View {
                 .fill(TeleGrabTheme.surfaceCard)
                 .overlay(
                     RoundedRectangle(cornerRadius: TeleGrabTheme.radiusLG, style: .continuous)
+                        .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                )
+        )
+    }
+
+    private var colabOptionsSection: some View {
+        VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSM) {
+            HStack(spacing: TeleGrabTheme.spaceSM) {
+                SwiftUI.Text("COLAB OPTIONS")
+                    .font(.system(size: 11, weight: .medium))
+                    .tracking(0.5)
+                    .foregroundColor(TeleGrabTheme.textSecondary)
+
+                Spacer()
+
+                Button {
+                    dismissKeyboard()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showColabQueue = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "list.bullet.rectangle")
+                            .font(.system(size: 11, weight: .semibold))
+                        SwiftUI.Text("Colab Queue")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundColor(TeleGrabTheme.accentBlue)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule()
+                            .fill(TeleGrabTheme.accentBlueTint)
+                            .overlay(
+                                Capsule()
+                                    .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: TeleGrabTheme.spaceSM) {
+                HStack(spacing: 4) {
+                    ForEach(ColabDownloadMode.allCases) { mode in
+                        let isSelected = remoteService.selectedMode == mode
+                        Button {
+                            remoteService.selectedMode = mode
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } label: {
+                            SwiftUI.Text(mode.displayName)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(isSelected ? .white : TeleGrabTheme.textSecondary)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 30)
+                                .background(
+                                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusXS, style: .continuous)
+                                        .fill(isSelected ? TeleGrabTheme.primaryBlue : TeleGrabTheme.surfaceElevated)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(
+                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                        .fill(TeleGrabTheme.surfaceInput)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                        )
+                )
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4) {
+                    ForEach(ColabDownloadQuality.allCases) { quality in
+                        let isSelected = remoteService.selectedQuality == quality
+                        Button {
+                            remoteService.selectedQuality = quality
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } label: {
+                            SwiftUI.Text(quality.displayName)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(isSelected ? TeleGrabTheme.accentBlue : TeleGrabTheme.textSecondary)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 30)
+                                .background(
+                                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusXS, style: .continuous)
+                                        .fill(isSelected ? TeleGrabTheme.accentBlueTint : TeleGrabTheme.surfaceElevated)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(
+                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                        .fill(TeleGrabTheme.surfaceInput)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                        )
+                )
+            }
+
+            if let metadata = matchedCapturedMetadata {
+                let hasReferer = metadata.referer != nil
+                let hasUA = metadata.userAgent != nil
+                if hasReferer || hasUA {
+                    let labelText: String = {
+                        if hasReferer && hasUA {
+                            return "Captured Referer & User-Agent ready"
+                        } else if hasReferer {
+                            return "Captured Referer ready"
+                        } else {
+                            return "Captured User-Agent ready"
+                        }
+                    }()
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(TeleGrabTheme.statusGreen)
+                        SwiftUI.Text(labelText)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(TeleGrabTheme.statusGreen)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule()
+                            .fill(TeleGrabTheme.statusGreenBg)
+                    )
+                }
+            }
+        }
+    }
+
+    private func colabSuccessBanner(message: String) -> some View {
+        HStack(alignment: .top, spacing: TeleGrabTheme.spaceSM) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(TeleGrabTheme.statusGreen)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: TeleGrabTheme.spaceXS) {
+                SwiftUI.Text(message)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(TeleGrabTheme.statusGreen)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button("View Queue") {
+                    showColabQueue = true
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(TeleGrabTheme.accentBlue)
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                colabSuccessMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(TeleGrabTheme.textSecondary)
+                    .padding(4)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(TeleGrabTheme.spaceMD)
+        .background(
+            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                .fill(TeleGrabTheme.statusGreenBg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
                         .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
                 )
         )
@@ -5180,6 +5516,114 @@ private struct DownloaderTabView: View {
 
         case .invalid:
             httpManager.downloadErrorMessage = "Enter a valid t.me/... link, .m3u8 playlist URL, or direct http:// / https:// file URL."
+        }
+    }
+
+    private func resolveColabTargetURL(_ raw: String) -> String? {
+        let cleaned = DownloadURLRouter.cleanInput(raw)
+        guard !cleaned.isEmpty else { return nil }
+
+        let route = DownloadURLRouter.classify(cleaned)
+        switch route {
+        case .telegram(let tgLink):
+            let normalized = tgLink.contains("://") ? tgLink : "https://\(tgLink)"
+            guard let url = URL(string: normalized),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = url.host, !host.isEmpty
+            else {
+                return nil
+            }
+            return url.absoluteString
+        case .hls(let hlsURL):
+            return hlsURL.absoluteString
+        case .http(let directURL):
+            return directURL.absoluteString
+        case .invalid:
+            return nil
+        }
+    }
+
+    private func resolveCapturedMetadata(for urlString: String) -> CapturedColabMetadata? {
+        let cleaned = DownloadURLRouter.cleanInput(urlString)
+        let stored = draftStore.capturedMetadata(for: cleaned)
+        let sniffed = webController.detectedMedia.first {
+            DownloadURLRouter.cleanInput($0.url.absoluteString) == cleaned
+        }
+
+        if let sniffed {
+            let referer = sniffed.referer ?? webController.currentPageURL ?? stored?.referer
+            let userAgent = sniffed.userAgent ?? webController.userAgent ?? stored?.userAgent
+            let filename = stored?.filename ?? sniffed.fileName
+            return CapturedColabMetadata(
+                urlString: cleaned,
+                filename: filename,
+                referer: referer,
+                userAgent: userAgent
+            )
+        }
+        return stored
+    }
+
+    private func triggerSendToColab() {
+        dismissKeyboard()
+        colabSuccessMessage = nil
+        colabAlertShowsSettingsAction = false
+
+        guard !isSendingToColab else { return }
+
+        guard remoteService.hasConfiguredServer else {
+            colabAlertTitle = "Colab Server Not Configured"
+            colabAlertMessage = RemoteServerError.missingServerURL.localizedDescription
+            colabAlertShowsSettingsAction = true
+            return
+        }
+
+        let rawURLSnapshot = draftStore.urlText
+        guard let targetURL = resolveColabTargetURL(rawURLSnapshot) else {
+            colabAlertTitle = "Invalid URL"
+            colabAlertMessage = "Enter a valid http://, https://, .m3u8, or t.me/... link to send to the Colab server."
+            colabAlertShowsSettingsAction = false
+            return
+        }
+
+        let metadata = resolveCapturedMetadata(for: targetURL)
+        let customNameTrimmed = draftStore.customFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedFilename: String? = customNameTrimmed.isEmpty ? metadata?.filename : customNameTrimmed
+        let mode = remoteService.selectedMode.rawValue
+        let quality = remoteService.selectedQuality.rawValue
+        let referer = metadata?.referer
+        let userAgent = metadata?.userAgent
+
+        isSendingToColab = true
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+
+        Task { @MainActor in
+            defer { isSendingToColab = false }
+            do {
+                let jobID = try await remoteService.sendDownload(
+                    url: targetURL,
+                    filename: resolvedFilename,
+                    mode: mode,
+                    quality: quality,
+                    referer: referer,
+                    userAgent: userAgent
+                )
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                colabSuccessMessage = "Queued on Colab (\(mode.uppercased()) · \(quality)) · ID: \(jobID)"
+            } catch is CancellationError {
+                return
+            } catch let remoteError as RemoteServerError {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                colabAlertTitle = "Send to Colab Failed"
+                colabAlertMessage = remoteError.localizedDescription
+                colabAlertShowsSettingsAction = remoteError.suggestsOpeningSettings
+            } catch {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                colabAlertTitle = "Send to Colab Failed"
+                colabAlertMessage = error.localizedDescription
+                colabAlertShowsSettingsAction = false
+            }
         }
     }
 }
@@ -5480,6 +5924,9 @@ private struct CompletedDownloadCard: View {
 private struct SettingsTabView: View {
     @EnvironmentObject private var manager: TeleGrabManager
     @EnvironmentObject private var webController: WebBrowserController
+    @EnvironmentObject private var remoteService: RemoteServerService
+
+    @Binding var showColabQueue: Bool
 
     @AppStorage("webAdBlockEnabled") private var webAdBlockEnabled: Bool = true
     @AppStorage("hlsOutputFormat") private var hlsOutputFormatRaw: String = HLSOutputFormat.mp4.rawValue
@@ -5493,6 +5940,7 @@ private struct SettingsTabView: View {
     @State private var credentialsSavedFeedback: Bool = false
     @State private var credentialsValidationError: String?
 
+    @State private var colabURLInput: String = ""
     @State private var showResetSessionAlert: Bool = false
     @State private var showClearDownloadsAlert: Bool = false
     @FocusState private var focusedField: SettingsField?
@@ -5503,6 +5951,7 @@ private struct SettingsTabView: View {
         case password
         case apiId
         case apiHash
+        case colabServerURL
     }
 
     var body: some View {
@@ -5513,6 +5962,7 @@ private struct SettingsTabView: View {
                 VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSection) {
                     telegramAccountSection
                     apiCredentialsSection
+                    colabServerSection
                     hlsDownloadsSection
                     webBrowserSection
                     storageSection
@@ -5526,7 +5976,17 @@ private struct SettingsTabView: View {
         .background(TeleGrabTheme.background)
         .onAppear {
             syncStoredCredentialsToInputs()
+            colabURLInput = remoteService.colabServerURL
             manager.refreshCompletedFiles()
+        }
+        .onChange(of: focusedField) { newField in
+            if newField != .colabServerURL {
+                let normalized = RemoteServerService.normalizeBaseURL(colabURLInput)
+                if colabURLInput != normalized {
+                    colabURLInput = normalized
+                }
+                remoteService.updateServerURL(normalized)
+            }
         }
         .alert("Log Out & Reset Session?", isPresented: $showResetSessionAlert) {
             Button("Cancel", role: .cancel) {}
@@ -5881,6 +6341,239 @@ private struct SettingsTabView: View {
                 .padding(TeleGrabTheme.spaceMD)
             }
             .groupedCardStyle()
+        }
+    }
+
+    private var colabStatusDotColor: Color {
+        switch remoteService.connectionState {
+        case .connected:
+            return TeleGrabTheme.statusGreen
+        case .failed:
+            return TeleGrabTheme.destructive
+        case .testing:
+            return TeleGrabTheme.statusAmber
+        case .idle:
+            return remoteService.hasConfiguredServer ? TeleGrabTheme.accentBlue : TeleGrabTheme.textTertiary
+        }
+    }
+
+    private var colabStatusLabel: String {
+        switch remoteService.connectionState {
+        case .connected:
+            return "Connected"
+        case .failed:
+            return "Failed"
+        case .testing:
+            return "Testing..."
+        case .idle:
+            return remoteService.hasConfiguredServer ? "Configured" : "Not Set"
+        }
+    }
+
+    private var colabServerSection: some View {
+        VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSM) {
+            settingsSectionHeading("COLAB SERVER")
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: TeleGrabTheme.spaceMD) {
+                    HStack(spacing: TeleGrabTheme.spaceSM) {
+                        Circle()
+                            .fill(colabStatusDotColor)
+                            .frame(width: 8, height: 8)
+                        SwiftUI.Text("Connection")
+                            .font(.system(size: 15, weight: .regular))
+                            .foregroundColor(TeleGrabTheme.textPrimary)
+                    }
+                    Spacer()
+                    SwiftUI.Text(colabStatusLabel)
+                        .font(.system(size: 13, weight: .regular, design: .monospaced))
+                        .foregroundColor(colabStatusDotColor)
+                }
+                .padding(.horizontal, TeleGrabTheme.spaceLG)
+                .padding(.vertical, TeleGrabTheme.spaceMD)
+
+                cardDivider
+
+                VStack(alignment: .leading, spacing: TeleGrabTheme.spaceSM) {
+                    HStack(spacing: TeleGrabTheme.spaceSM) {
+                        TextField(
+                            "",
+                            text: $colabURLInput,
+                            prompt: SwiftUI.Text("https://xxxx.trycloudflare.com")
+                                .foregroundColor(TeleGrabTheme.textTertiary)
+                        )
+                        .font(.system(size: 13, weight: .regular, design: .monospaced))
+                        .foregroundColor(TeleGrabTheme.textPrimary)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .focused($focusedField, equals: .colabServerURL)
+                        .onChange(of: colabURLInput) { newValue in
+                            remoteService.updateServerURL(newValue)
+                        }
+                        .onSubmit {
+                            normalizeColabURLInput()
+                            focusedField = nil
+                        }
+
+                        if !colabURLInput.isEmpty {
+                            Button {
+                                colabURLInput = ""
+                                remoteService.updateServerURL("")
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 15))
+                                    .foregroundColor(TeleGrabTheme.textTertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear Colab server URL")
+                        }
+
+                        Button {
+                            pasteColabURLFromClipboard()
+                        } label: {
+                            SwiftUI.Text("Paste")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(TeleGrabTheme.accentBlue)
+                                .padding(.horizontal, TeleGrabTheme.spaceMD)
+                                .padding(.vertical, 7)
+                                .background(
+                                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusXS, style: .continuous)
+                                        .fill(TeleGrabTheme.accentBlueTint)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(minHeight: 46)
+                    .padding(.leading, TeleGrabTheme.spaceMD)
+                    .padding(.trailing, TeleGrabTheme.spaceXS + 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                            .fill(TeleGrabTheme.surfaceInput)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                    .stroke(
+                                        focusedField == .colabServerURL ? TeleGrabTheme.accentBlue : TeleGrabTheme.borderSubtle,
+                                        lineWidth: 1
+                                    )
+                            )
+                    )
+
+                    SwiftUI.Text("Paste the Cloudflare quick tunnel URL from your Google Colab notebook. Trailing slashes and whitespace are trimmed automatically.")
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundColor(TeleGrabTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(TeleGrabTheme.spaceMD)
+
+                cardDivider
+
+                VStack(spacing: TeleGrabTheme.spaceSM) {
+                    if case .connected = remoteService.connectionState {
+                        HStack(spacing: TeleGrabTheme.spaceSM) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(TeleGrabTheme.statusGreen)
+                            SwiftUI.Text("Colab server connected")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(TeleGrabTheme.statusGreen)
+                            Spacer()
+                        }
+                        .padding(TeleGrabTheme.spaceMD)
+                        .background(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                .fill(TeleGrabTheme.statusGreenBg)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                        .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                                )
+                        )
+                    } else if case .failed(let message) = remoteService.connectionState {
+                        HStack(alignment: .top, spacing: TeleGrabTheme.spaceSM) {
+                            Image(systemName: "xmark.octagon.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(TeleGrabTheme.destructive)
+                                .padding(.top, 1)
+                            SwiftUI.Text(message)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(TeleGrabTheme.destructive)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(TeleGrabTheme.spaceMD)
+                        .background(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                .fill(TeleGrabTheme.destructiveBg)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                        .stroke(TeleGrabTheme.borderSubtle, lineWidth: 1)
+                                )
+                        )
+                    }
+
+                    PrimaryActionButton(
+                        title: remoteService.connectionState == .testing ? "Testing..." : "Test Connection",
+                        isLoading: remoteService.connectionState == .testing
+                    ) {
+                        testColabConnectionTapped()
+                    }
+
+                    if remoteService.hasConfiguredServer {
+                        Button {
+                            focusedField = nil
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            showColabQueue = true
+                        } label: {
+                            HStack(spacing: TeleGrabTheme.spaceSM) {
+                                Image(systemName: "list.bullet.rectangle")
+                                    .font(.system(size: 14, weight: .semibold))
+                                SwiftUI.Text("Open Colab Queue")
+                                    .font(.system(size: 14, weight: .semibold))
+                            }
+                            .foregroundColor(TeleGrabTheme.accentBlue)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 42)
+                            .background(
+                                RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                    .fill(TeleGrabTheme.accentBlueTint)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: TeleGrabTheme.radiusMD, style: .continuous)
+                                            .stroke(TeleGrabTheme.accentBlue.opacity(0.45), lineWidth: 1)
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(TeleGrabTheme.spaceMD)
+            }
+            .groupedCardStyle()
+        }
+    }
+
+    private func normalizeColabURLInput() {
+        let normalized = RemoteServerService.normalizeBaseURL(colabURLInput)
+        if colabURLInput != normalized {
+            colabURLInput = normalized
+        }
+        remoteService.updateServerURL(normalized)
+    }
+
+    private func pasteColabURLFromClipboard() {
+        guard let pasted = UIPasteboard.general.string, !pasted.isEmpty else { return }
+        let normalized = RemoteServerService.normalizeBaseURL(pasted)
+        colabURLInput = normalized
+        remoteService.updateServerURL(normalized)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func testColabConnectionTapped() {
+        focusedField = nil
+        normalizeColabURLInput()
+        Task { @MainActor in
+            let ok = await remoteService.pingServer()
+            UINotificationFeedbackGenerator().notificationOccurred(ok ? .success : .error)
         }
     }
 
@@ -7576,13 +8269,19 @@ private struct WebBrowserTabView: View {
     @EnvironmentObject private var webController: WebBrowserController
     @EnvironmentObject private var httpManager: MultiThreadDownloadManager
     @EnvironmentObject private var hlsManager: HLSDownloadManager
+    @EnvironmentObject private var remoteService: RemoteServerService
+    @EnvironmentObject private var draftStore: DownloaderDraftStore
 
     @AppStorage("webAdBlockEnabled") private var webAdBlockEnabled: Bool = true
 
     @Binding var selectedTab: TeleGrabTab
+    @Binding var showColabQueue: Bool
 
     @State private var showMediaSheet: Bool = false
     @State private var previewingMedia: SniffedMediaItem?
+    @State private var colabAlertTitle: String = ""
+    @State private var colabAlertMessage: String?
+    @State private var colabAlertShowsSettingsAction: Bool = false
     @FocusState private var isAddressFocused: Bool
 
     private var isSecureURL: Bool {
@@ -7638,6 +8337,33 @@ private struct WebBrowserTabView: View {
                 webController.shouldOpenMediaSheet = false
             }
         }
+        .alert(
+            colabAlertTitle.isEmpty ? "Colab Server" : colabAlertTitle,
+            isPresented: Binding(
+                get: { colabAlertMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        colabAlertMessage = nil
+                    }
+                }
+            )
+        ) {
+            if colabAlertShowsSettingsAction {
+                Button("Open Settings") {
+                    colabAlertMessage = nil
+                    selectedTab = .settings
+                }
+                Button("Cancel", role: .cancel) {
+                    colabAlertMessage = nil
+                }
+            } else {
+                Button("OK", role: .cancel) {
+                    colabAlertMessage = nil
+                }
+            }
+        } message: {
+            SwiftUI.Text(colabAlertMessage ?? "")
+        }
         .sheet(isPresented: $showMediaSheet) {
             SniffedMediaSheet(
                 onPreview: { item in
@@ -7653,11 +8379,17 @@ private struct WebBrowserTabView: View {
                 onDownloadHLS: { item, manualKeyURL, customFileName in
                     showMediaSheet = false
                     startHLSDownload(for: item, manualKeyURL: manualKeyURL, customFileName: customFileName)
+                },
+                onSendToColab: { item, customFileName in
+                    showMediaSheet = false
+                    sendMediaToColab(item: item, customFileName: customFileName)
                 }
             )
             .environmentObject(webController)
             .environmentObject(httpManager)
             .environmentObject(hlsManager)
+            .environmentObject(remoteService)
+            .environmentObject(draftStore)
         }
         .fullScreenCover(item: $previewingMedia) { item in
             RemoteMediaPlayerSheet(
@@ -7672,6 +8404,7 @@ private struct WebBrowserTabView: View {
                 }
             )
             .environmentObject(webController)
+            .environmentObject(draftStore)
         }
     }
 
@@ -7934,15 +8667,72 @@ private struct WebBrowserTabView: View {
             )
         }
     }
+
+    private func sendMediaToColab(item: SniffedMediaItem, customFileName: String) {
+        guard remoteService.hasConfiguredServer else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                colabAlertTitle = "Colab Server Not Configured"
+                colabAlertMessage = RemoteServerError.missingServerURL.localizedDescription
+                colabAlertShowsSettingsAction = true
+            }
+            return
+        }
+
+        Task { @MainActor in
+            let headers = await webController.buildRequestHeaders(for: item)
+            let referer = headers["Referer"] ?? item.referer ?? webController.currentPageURL
+            let userAgent = headers["User-Agent"] ?? item.userAgent ?? webController.userAgent
+
+            draftStore.rememberCapturedMetadata(
+                url: item.url.absoluteString,
+                filename: customFileName,
+                referer: referer,
+                userAgent: userAgent
+            )
+
+            do {
+                _ = try await remoteService.sendDownload(
+                    url: item.url.absoluteString,
+                    filename: customFileName,
+                    mode: remoteService.selectedMode.rawValue,
+                    quality: remoteService.selectedQuality.rawValue,
+                    referer: referer,
+                    userAgent: userAgent
+                )
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    showColabQueue = true
+                }
+            } catch is CancellationError {
+                return
+            } catch let remoteError as RemoteServerError {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    colabAlertTitle = "Send to Colab Failed"
+                    colabAlertMessage = remoteError.localizedDescription
+                    colabAlertShowsSettingsAction = remoteError.suggestsOpeningSettings
+                }
+            } catch {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    colabAlertTitle = "Send to Colab Failed"
+                    colabAlertMessage = error.localizedDescription
+                    colabAlertShowsSettingsAction = false
+                }
+            }
+        }
+    }
 }
 
 private struct SniffedMediaSheet: View {
     @EnvironmentObject private var webController: WebBrowserController
+    @EnvironmentObject private var draftStore: DownloaderDraftStore
     @Environment(\.dismiss) private var dismiss
 
     let onPreview: (SniffedMediaItem) -> Void
     let onDownloadDirect: (SniffedMediaItem, String) -> Void
     let onDownloadHLS: (SniffedMediaItem, String, String) -> Void
+    let onSendToColab: (SniffedMediaItem, String) -> Void
 
     @State private var manualAESKeyURL: String = ""
     @State private var editedFileNames: [String: String] = [:]
@@ -8048,6 +8838,9 @@ private struct SniffedMediaSheet: View {
                                     } else {
                                         onDownloadDirect(item, resolvedName)
                                     }
+                                },
+                                onSendToColab: { resolvedName in
+                                    onSendToColab(item, resolvedName)
                                 }
                             )
                         }
@@ -8074,10 +8867,14 @@ private struct SniffedMediaSheet: View {
 }
 
 private struct SniffedMediaCard: View {
+    @EnvironmentObject private var webController: WebBrowserController
+    @EnvironmentObject private var draftStore: DownloaderDraftStore
+
     let item: SniffedMediaItem
     @Binding var editedStem: String
     let onPreview: () -> Void
     let onDownload: (String) -> Void
+    let onSendToColab: (String) -> Void
 
     @State private var isCopied: Bool = false
     @State private var copyResetTask: Task<Void, Never>?
@@ -8289,6 +9086,29 @@ private struct SniffedMediaCard: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            Button {
+                onSendToColab(resolvedFileName)
+            } label: {
+                HStack(spacing: TeleGrabTheme.spaceXS + 2) {
+                    Image(systemName: "icloud.and.arrow.up")
+                        .font(.system(size: 13, weight: .semibold))
+                    SwiftUI.Text("Send to Colab")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundColor(TeleGrabTheme.accentBlue)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 38)
+                .background(
+                    RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                        .fill(TeleGrabTheme.accentBlueTint)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: TeleGrabTheme.radiusSM, style: .continuous)
+                                .stroke(TeleGrabTheme.accentBlue.opacity(0.45), lineWidth: 1)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
         }
         .padding(TeleGrabTheme.spaceLG)
         .groupedCardStyle()
@@ -8300,6 +9120,12 @@ private struct SniffedMediaCard: View {
 
     private func copyLinkToPasteboard() {
         UIPasteboard.general.string = item.url.absoluteString
+        draftStore.rememberCapturedMetadata(
+            url: item.url.absoluteString,
+            filename: resolvedFileName,
+            referer: item.referer ?? webController.currentPageURL,
+            userAgent: item.userAgent ?? webController.userAgent
+        )
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         copyResetTask?.cancel()
         withAnimation(.easeInOut(duration: 0.15)) {
@@ -8318,6 +9144,7 @@ private struct SniffedMediaCard: View {
 
 private struct RemoteMediaPlayerSheet: View {
     @EnvironmentObject private var webController: WebBrowserController
+    @EnvironmentObject private var draftStore: DownloaderDraftStore
     @Environment(\.dismiss) private var dismiss
 
     let item: SniffedMediaItem
@@ -8442,6 +9269,12 @@ private struct RemoteMediaPlayerSheet: View {
 
     private func copyLinkToPasteboard() {
         UIPasteboard.general.string = item.url.absoluteString
+        draftStore.rememberCapturedMetadata(
+            url: item.url.absoluteString,
+            filename: item.fileName,
+            referer: item.referer ?? webController.currentPageURL,
+            userAgent: item.userAgent ?? webController.userAgent
+        )
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         copyResetTask?.cancel()
         withAnimation(.easeInOut(duration: 0.15)) {
@@ -8468,6 +9301,7 @@ struct ContentView_Previews: PreviewProvider {
             .environmentObject(HLSDownloadManager.shared)
             .environmentObject(WebBrowserController())
             .environmentObject(DownloaderDraftStore())
+            .environmentObject(RemoteServerService.shared)
             .preferredColorScheme(.dark)
     }
 }
