@@ -502,7 +502,7 @@ enum WebMediaDownloadPhase: Equatable, Sendable {
 struct WebMediaDownloadTaskItem: Identifiable, Equatable, Sendable {
     let id: UUID
     let format: WebMediaFormat
-    let fileName: String
+    var fileName: String
     var phase: WebMediaDownloadPhase
     var progress: Double
     var downloadedBytes: Int64
