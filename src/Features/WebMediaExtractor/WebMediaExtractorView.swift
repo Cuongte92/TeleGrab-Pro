@@ -42,8 +42,9 @@ struct WebMediaExtractorView: View {
         case cookies
     }
 
+    @MainActor
     init(
-        service: WebMediaExtractorService = .shared,
+        service: WebMediaExtractorService? = nil,
         initialURL: String = "",
         initialReferer: String = "",
         initialUserAgent: String = "",
@@ -51,7 +52,7 @@ struct WebMediaExtractorView: View {
         showsDismissButton: Bool = false,
         onFileSaved: ((URL) -> Void)? = nil
     ) {
-        self._service = ObservedObject(wrappedValue: service)
+        self._service = ObservedObject(wrappedValue: service ?? .shared)
         self._urlInput = State(initialValue: initialURL)
         self._refererInput = State(initialValue: initialReferer)
         self._userAgentInput = State(initialValue: initialUserAgent)
